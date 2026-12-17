@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X, ExternalLink, Check, AlertTriangle } from 'lucide-react';
 import { api, formatDuration } from '../api/client';
 import type { JobSummary } from '../types';
+import { MarkdownView } from './MarkdownView';
 
 interface JobDrawerProps {
   job: JobSummary | null;
@@ -25,6 +26,12 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
   });
 
   const detail = detailQuery.data;
+
+  const decisionArtifact = useQuery({
+    queryKey: ['artifact', job?.project, job?.id, 'decision.md'],
+    queryFn: () => api.getArtifact(job!.project, job!.id, 'decision.md'),
+    enabled: Boolean(job && tab === 'overview' && detail?.artifacts.includes('decision.md')),
+  });
 
   const specArtifact = useQuery({
     queryKey: ['artifact', job?.project, job?.id, 'spec.md'],
@@ -211,6 +218,10 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
                 )}
               </div>
 
+              {decisionArtifact.data?.content && (
+                <MarkdownView content={decisionArtifact.data.content} filename="decision.md" />
+              )}
+
               {detail?.events && detail.events.length > 0 && (
                 <div>
                   <h3 className="mb-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300">Event timeline</h3>
@@ -235,17 +246,23 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
             </div>
           )}
 
-          {tab === 'spec' && (
-            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
-              {specArtifact.data?.content ?? (detail?.artifacts.includes('spec.md') ? 'Loading...' : 'No spec.md found.')}
-            </pre>
-          )}
+          {tab === 'spec' &&
+            (specArtifact.data?.content ? (
+              <MarkdownView content={specArtifact.data.content} filename="spec.md" />
+            ) : (
+              <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50">
+                {detail?.artifacts.includes('spec.md') ? 'Loading...' : 'No spec.md found.'}
+              </div>
+            ))}
 
-          {tab === 'build' && (
-            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
-              {buildArtifact.data?.content ?? (detail?.artifacts.includes('build.md') ? 'Loading...' : 'No build.md found.')}
-            </pre>
-          )}
+          {tab === 'build' &&
+            (buildArtifact.data?.content ? (
+              <MarkdownView content={buildArtifact.data.content} filename="build.md" />
+            ) : (
+              <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50">
+                {detail?.artifacts.includes('build.md') ? 'Loading...' : 'No build.md found.'}
+              </div>
+            ))}
 
           {tab === 'reviews' && (
             <div className="space-y-3">
@@ -268,9 +285,13 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
                       </button>
                     ))}
                   </div>
-                  <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
-                    {reviewArtifact.data?.content ?? 'Loading...'}
-                  </pre>
+                  {reviewArtifact.data?.content ? (
+                    <MarkdownView content={reviewArtifact.data.content} filename={selectedReview} />
+                  ) : (
+                    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50">
+                      Loading...
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -279,9 +300,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
           {tab === 'verify' && (
             <div className="space-y-4">
               {verifyArtifact.data?.content && (
-                <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
-                  {verifyArtifact.data.content}
-                </pre>
+                <MarkdownView content={verifyArtifact.data.content} filename="verify.md" />
               )}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
