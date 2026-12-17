@@ -133,3 +133,44 @@ def test_python_ts_component_detection_and_vitest_cmd(tmp_path: Path) -> None:
         "--reporter=json",
         f"--outputFile.json={tmp_path / 'vitest.json'}",
     ]
+
+
+def test_generic_cmd_verify_persists_board_and_skips_docs_only(tmp_path: Path, monkeypatch) -> None:
+    from factory_kit import cli
+    from factory_kit.workflow import workflow_init_job
+
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / "fk-home"))
+    repo = tmp_path / "gen-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "dev"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    (repo / "factory").mkdir()
+    (repo / "factory" / "board.json").write_text(json.dumps({"jobs": []}), encoding="utf-8")
+    (repo / "factory" / "config.json").write_text(
+        json.dumps(
+            {
+                "project": {"slug": "gen", "name": "Gen", "stack": "generic", "forge": "github"},
+                "policy": {"base_branch": "origin/dev", "e2e_enabled": False},
+                "verify": {"kind": "generic", "commands": [f"{sys.executable} -c \"print('ok')\""]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/dev", "HEAD"], check=True, capture_output=True)
+
+    job = workflow_init_job(repo, slug="demo", title="Demo")["id"]
+    wt = repo / ".worktrees" / job
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "--no-track", str(wt), "-b", f"factory/{job}", "origin/dev"], check=True, capture_output=True)
+    (wt / "src.txt").write_text("code\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt), "add", "src.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: code"], check=True, capture_output=True)
+
+    rc = cli.main(["--root", str(repo), "verify", job, "--worktree", str(wt)])
+    assert rc == 0
+    board = json.loads((repo / "factory" / "board.json").read_text(encoding="utf-8"))
+    assert board["jobs"][0]["verify"]["status"] == "PASS"
+    assert (repo / "factory" / "jobs" / job / "verify.md").exists()

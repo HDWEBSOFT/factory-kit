@@ -24,17 +24,22 @@ from factory_kit.config import (
     get_home_dir,
     load_repo_policy,
     register_project_in_config,
+    utc_now_iso,
 )
 from factory_kit.db.models import Job, JobCheck, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
 from factory_kit.guard import run_guard_stdin
 from factory_kit.ingest import (
+    RepoBoardStore,
+    atomic_write_text,
     ingest_all,
     ingest_project,
     sync_projects_from_config,
 )
 from factory_kit.workflow import (
+    git_diff_files,
     resolve_repo_root,
+    sync_repo_to_db,
     workflow_add_check,
     workflow_auth_refresh,
     workflow_check_evidence_ready,
@@ -755,8 +760,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if args.vitest_workers is not None:
             cmd.extend(["--vitest-workers", str(args.vitest_workers)])
         proc = subprocess.run(cmd, cwd=str(root))
-        from factory_kit.workflow import sync_repo_to_db
-
         sync_repo_to_db(root)
         return proc.returncode
 
@@ -792,19 +795,54 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return 0 if out["status"] == "PASS" else 1
 
     commands = list(verify_cfg.get("commands") or [])
-    job_dir = root / "factory" / "jobs" / args.job_id
+    base = args.base or policy["base_branch"]
+    store = RepoBoardStore(root, project_slug=detect_project(root)["slug"])
+    store.get_job(args.job_id)
+    job_dir = store.factory_dir / "jobs" / args.job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    verify_md = job_dir / "verify.md"
+    verify_log = job_dir / "verify.log"
+
     head_proc = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True)
     head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else "HEAD"
-    res = run_generic_verify(
-        worktree,
-        commands,
-        job_dir / "verify.md",
-        job_dir / "verify.log",
-        head_sha=head_sha,
-        base=args.base or policy["base_branch"],
-        timeout=int(args.timeout or verify_cfg.get("timeout") or 600),
-    )
-    print(json.dumps({"job_id": args.job_id, **res}))
+
+    docs_only = False
+    try:
+        changed = git_diff_files(worktree, f"{base}...HEAD")
+        docs_only = len(changed) > 0 and all(f.endswith(".md") or f.startswith("docs/") for f in changed)
+    except subprocess.CalledProcessError:
+        changed = []
+
+    if docs_only:
+        atomic_write_text(
+            verify_md,
+            f"VERDICT: PASS\n\nVerified commit `{head_sha}` in 0s (docs-only change; verify commands skipped).\n",
+        )
+        res = {"status": "PASS", "head_sha": head_sha, "errors": [], "duration_seconds": 0}
+    else:
+        res = run_generic_verify(
+            worktree,
+            commands,
+            verify_md,
+            verify_log,
+            head_sha=head_sha,
+            base=base,
+            timeout=int(args.timeout or verify_cfg.get("timeout") or 600),
+        )
+
+    summary = {
+        "status": res["status"],
+        "head_sha": res["head_sha"],
+        "regressions": [],
+        "known_failures": 0,
+        "pre_existing_unlisted": [],
+        "errors": res.get("errors", []),
+        "duration_seconds": res.get("duration_seconds", 0),
+    }
+    store.update_job(args.job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+    store.emit_event(args.job_id, "verify.completed", summary)
+    sync_repo_to_db(store.root)
+    print(json.dumps({"job_id": args.job_id, **summary, "verify_file": str(verify_md)}))
     return 0 if res["status"] == "PASS" else 1
 
 
