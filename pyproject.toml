@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "factory-kit"
+version = "0.1.0"
+description = "Shared local software factory control plane, stack-aware init, Claude Code guardrails, and SQLite/Postgres multi-project dashboard."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.14",
+    "fastapi>=0.115",
+    "pydantic>=2.9",
+    "sqlalchemy>=2.0",
+    "uvicorn[standard]>=0.32",
+    "watchfiles>=1.0",
+]
+
+[project.scripts]
+factory-kit = "factory_kit.cli:main"
+
+[project.urls]
+Repository = "https://github.com/quynhlv/factory-kit"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/factory_kit"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/factory_kit/templates" = "factory_kit/templates"
+"web/dist" = "factory_kit/web_dist"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

@@ -1,0 +1,753 @@
+"""Shared CLI entry point for factory-kit."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+
+from factory_kit import __version__
+from factory_kit.adapters.forge import sync_project
+from factory_kit.adapters.verify import run_generic_verify
+from factory_kit.config import (
+    build_repo_config_dict,
+    detect_project,
+    get_config_path,
+    get_database_url,
+    get_home_dir,
+    load_repo_policy,
+    register_project_in_config,
+)
+from factory_kit.db.models import Job, JobCheck, Project
+from factory_kit.db.session import create_db_engine, init_db, session_scope
+from factory_kit.guard import run_guard_stdin
+from factory_kit.ingest import (
+    ingest_all,
+    ingest_project,
+    mutate_repo_check,
+    sync_projects_from_config,
+    verify_all_repo_checks,
+)
+
+
+def _templates_root() -> Path:
+    pkg_dir = Path(__file__).resolve().parent / "templates"
+    if pkg_dir.exists():
+        return pkg_dir
+    return Path(str(resources.files("factory_kit").joinpath("templates")))
+
+
+def _format_duration(seconds: int | None) -> str:
+    if seconds is None:
+        return "-"
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem_s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {rem_s}s"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs}h {rem_m}m"
+
+
+def _ensure_git_info_exclude(root: Path, patterns: list[str]) -> bool:
+    git_dir_proc = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--git-dir"],
+        capture_output=True,
+        text=True,
+    )
+    if git_dir_proc.returncode != 0:
+        return False
+    raw_git_dir = Path(git_dir_proc.stdout.strip())
+    git_dir = raw_git_dir if raw_git_dir.is_absolute() else (root / raw_git_dir)
+    exclude_path = git_dir / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+    existing_lines = {line.strip() for line in existing.splitlines()}
+    missing = [p for p in patterns if p not in existing_lines]
+    if not missing:
+        return False
+    addition = "\n".join(missing) + "\n"
+    if existing and not existing.endswith("\n"):
+        addition = "\n" + addition
+    exclude_path.write_text(existing + addition, encoding="utf-8")
+    return True
+
+
+def _resolve_project_from_cwd(session: Any, explicit_slug: str | None) -> Project:
+    if explicit_slug:
+        proj = session.execute(select(Project).where(Project.slug == explicit_slug)).scalar_one_or_none()
+        if proj is None:
+            raise KeyError(f"Project '{explicit_slug}' is not registered")
+        return proj
+
+    cwd = Path.cwd().resolve()
+    projects = session.execute(select(Project)).scalars().all()
+    best: Project | None = None
+    best_len = -1
+    for p in projects:
+        proot = Path(p.root_path).resolve()
+        if cwd == proot or proot in cwd.parents:
+            if len(str(proot)) > best_len:
+                best = p
+                best_len = len(str(proot))
+    if best is None:
+        raise ValueError("Could not infer project from current working directory; pass --project <slug>")
+    return best
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.path or ".").expanduser().resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Target path does not exist: {root}")
+
+    detected = detect_project(root)
+    if args.stack:
+        detected["stack"] = args.stack
+    if args.forge:
+        detected["forge"] = args.forge
+    if args.base:
+        detected["base_branch"] = args.base
+    if args.slug:
+        detected["slug"] = args.slug
+    if args.name:
+        detected["name"] = args.name
+
+    factory_dir = root / "factory"
+    factory_dir.mkdir(parents=True, exist_ok=True)
+    created: list[str] = []
+
+    cfg_path = factory_dir / "config.json"
+    if not cfg_path.exists() or args.force:
+        cfg_data = build_repo_config_dict(detected)
+        cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        created.append("factory/config.json")
+
+    tmpl_root = _templates_root()
+    proj_md = factory_dir / "project.md"
+    if not proj_md.exists() or args.force:
+        src_md = tmpl_root / "project_md" / f"{detected['stack']}.md"
+        if not src_md.exists():
+            src_md = tmpl_root / "project_md" / "generic.md"
+        body = src_md.read_text(encoding="utf-8")
+        body = body.replace("{{SOLUTION}}", detected.get("solution") or f"{detected['name']}.sln")
+        body = body.replace("{{TEST_PROJECT}}", detected.get("test_project") or "tests/")
+        proj_md.write_text(body, encoding="utf-8")
+        created.append("factory/project.md")
+
+    backlog_path = factory_dir / "backlog.md"
+    if not backlog_path.exists():
+        backlog_path.write_text(
+            "# Factory backlog\n\nAdd slices or standalone tasks below (`- [ ] ...`).\n",
+            encoding="utf-8",
+        )
+        created.append("factory/backlog.md")
+
+    kf_path = factory_dir / "known-failures.txt"
+    if not kf_path.exists():
+        kf_path.write_text(
+            "# Pre-existing test failures on the base branch (one exact test ID per line).\n",
+            encoding="utf-8",
+        )
+        created.append("factory/known-failures.txt")
+
+    board_path = factory_dir / "board.json"
+    if not board_path.exists():
+        board_path.write_text(json.dumps({"jobs": []}, indent=2) + "\n", encoding="utf-8")
+        created.append("factory/board.json")
+
+    if args.with_adr:
+        adr_dir = root / "docs" / "adr"
+        adr_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("TEMPLATE.md", "README.md"):
+            dest = adr_dir / fname
+            if not dest.exists():
+                shutil.copyfile(tmpl_root / "docs" / "adr" / fname, dest)
+                created.append(f"docs/adr/{fname}")
+
+    if args.local:
+        agents_dst = root / ".claude" / "agents"
+        skills_dst = root / ".claude" / "skills" / "factory"
+        agents_dst.mkdir(parents=True, exist_ok=True)
+        skills_dst.mkdir(parents=True, exist_ok=True)
+        for agent_file in (tmpl_root / "agents").glob("factory-*.md"):
+            shutil.copyfile(agent_file, agents_dst / agent_file.name)
+            created.append(f".claude/agents/{agent_file.name}")
+        shutil.copyfile(tmpl_root / "skills" / "factory" / "SKILL.md", skills_dst / "SKILL.md")
+        created.append(".claude/skills/factory/SKILL.md")
+
+    excluded = False
+    if not args.no_exclude:
+        patterns = ["factory/", ".worktrees/"]
+        if args.local:
+            patterns.append(".claude/")
+        excluded = _ensure_git_info_exclude(root, patterns)
+
+    register_project_in_config(
+        {
+            "slug": detected["slug"],
+            "name": detected["name"],
+            "root_path": str(root),
+            "stack": detected["stack"],
+            "forge": detected["forge"],
+            "base_branch": detected["base_branch"],
+        }
+    )
+
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        projects = sync_projects_from_config(session)
+        target = next(p for p in projects if p.slug == detected["slug"])
+        ingest_summary = ingest_project(session, target)
+
+    print(
+        json.dumps(
+            {
+                "detected": {
+                    "slug": detected["slug"],
+                    "name": detected["name"],
+                    "stack": detected["stack"],
+                    "forge": detected["forge"],
+                    "base_branch": detected["base_branch"],
+                },
+                "created": created,
+                "git_info_exclude_updated": excluded,
+                "ingested": ingest_summary,
+                "config_file": str(get_config_path()),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser().resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Repository path does not exist: {root}")
+    detected = detect_project(root)
+    if args.slug:
+        detected["slug"] = args.slug
+    if args.name:
+        detected["name"] = args.name
+    if args.stack:
+        detected["stack"] = args.stack
+    if args.forge:
+        detected["forge"] = args.forge
+    if args.base:
+        detected["base_branch"] = args.base
+
+    cfg_path = register_project_in_config(
+        {
+            "slug": detected["slug"],
+            "name": detected["name"],
+            "root_path": str(root),
+            "stack": detected["stack"],
+            "forge": detected["forge"],
+            "base_branch": detected["base_branch"],
+        }
+    )
+
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        projects = sync_projects_from_config(session)
+        target = next(p for p in projects if p.slug == detected["slug"])
+        ingest_summary = ingest_project(session, target)
+
+    print(
+        json.dumps(
+            {
+                "registered": {
+                    "slug": detected["slug"],
+                    "name": detected["name"],
+                    "root_path": str(root),
+                    "stack": detected["stack"],
+                    "forge": detected["forge"],
+                    "base_branch": detected["base_branch"],
+                },
+                "config_file": str(cfg_path),
+                "ingested": ingest_summary,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _merge_pretooluse_hook(settings: dict[str, Any], hook_cmd: str) -> tuple[dict[str, Any], bool]:
+    hooks = settings.setdefault("hooks", {})
+    pre_list = hooks.setdefault("PreToolUse", [])
+    if not isinstance(pre_list, list):
+        pre_list = []
+        hooks["PreToolUse"] = pre_list
+
+    for entry in pre_list:
+        if not isinstance(entry, dict):
+            continue
+        inner = entry.get("hooks") or []
+        if any(isinstance(h, dict) and "factory-kit guard" in str(h.get("command", "")) for h in inner):
+            return settings, False
+
+    pre_list.append(
+        {
+            "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|Read",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": hook_cmd,
+                }
+            ],
+        }
+    )
+    return settings, True
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    claude_dir = Path(args.claude_dir or (Path.home() / ".claude")).expanduser().resolve()
+    tmpl_root = _templates_root()
+    dry_run = bool(args.dry_run)
+    hook_cmd = args.hook_command or f"{sys.executable} -m factory_kit.cli guard"
+
+    actions: list[dict[str, str]] = []
+    agents_src = tmpl_root / "agents"
+    agents_dst = claude_dir / "agents"
+    skill_src = tmpl_root / "skills" / "factory" / "SKILL.md"
+    skill_dst = claude_dir / "skills" / "factory" / "SKILL.md"
+
+    for src in sorted(agents_src.glob("factory-*.md")):
+        dst = agents_dst / src.name
+        actions.append({"kind": "symlink", "src": str(src), "dst": str(dst)})
+        if not dry_run:
+            agents_dst.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink() or dst.exists():
+                dst.unlink()
+            dst.symlink_to(src)
+
+    actions.append({"kind": "symlink", "src": str(skill_src), "dst": str(skill_dst)})
+    if not dry_run:
+        skill_dst.parent.mkdir(parents=True, exist_ok=True)
+        if skill_dst.is_symlink() or skill_dst.exists():
+            skill_dst.unlink()
+        skill_dst.symlink_to(skill_src)
+
+    settings_path = claude_dir / "settings.json"
+    settings_data: dict[str, Any] = {}
+    if settings_path.exists():
+        raw = settings_path.read_text(encoding="utf-8").strip()
+        if raw:
+            settings_data = json.loads(raw)
+    updated_settings, hook_added = _merge_pretooluse_hook(settings_data, hook_cmd)
+    if hook_added:
+        actions.append({"kind": "hook", "dst": str(settings_path), "command": hook_cmd})
+        if not dry_run:
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            if settings_path.exists():
+                shutil.copyfile(settings_path, settings_path.with_suffix(".json.bak"))
+            settings_path.write_text(json.dumps(updated_settings, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps({"claude_dir": str(claude_dir), "dry_run": dry_run, "actions": actions}, indent=2))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    tools: dict[str, str | None] = {}
+    for binary in ("python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
+        tools[binary] = shutil.which(binary)
+
+    claude_dir = Path.home() / ".claude"
+    global_agents = sorted(p.name for p in (claude_dir / "agents").glob("factory-*.md")) if (claude_dir / "agents").exists() else []
+    global_skill = (claude_dir / "skills" / "factory" / "SKILL.md").exists()
+
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        projects = sync_projects_from_config(session)
+        job_count = len(session.execute(select(Job.id)).scalars().all())
+        project_rows = [
+            {
+                "slug": p.slug,
+                "name": p.name,
+                "stack": p.stack,
+                "forge": p.forge,
+                "exists": Path(p.root_path).exists(),
+            }
+            for p in projects
+        ]
+
+    report = {
+        "version": __version__,
+        "home_dir": str(get_home_dir()),
+        "config_file": str(get_config_path()),
+        "database_url": get_database_url(),
+        "total_jobs_in_db": job_count,
+        "projects": project_rows,
+        "claude_global": {
+            "agents": global_agents,
+            "skill_installed": global_skill,
+        },
+        "tools": tools,
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        if args.project:
+            sync_projects_from_config(session)
+            proj = session.execute(select(Project).where(Project.slug == args.project)).scalar_one_or_none()
+            if proj is None:
+                raise KeyError(f"Project '{args.project}' not found")
+            res = [ingest_project(session, proj)]
+        else:
+            res = ingest_all(session)
+    print(json.dumps({"ingested": res}, indent=2))
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from factory_kit.server import create_app
+
+    app = create_app(database_url=args.database_url, watch=not args.no_watch)
+    uvicorn.run(app, host=args.host, port=int(args.port), log_level="info")
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        ingest_all(session)
+        q = select(Job, Project).join(Project, Job.project_id == Project.id)
+        if args.project:
+            q = q.where(Project.slug == args.project)
+        rows = session.execute(q.order_by(Project.slug, Job.job_key)).all()
+
+        checks_map: dict[int, int] = {}
+        for job_id in [j.id for j, _ in rows]:
+            cnt = len(
+                session.execute(
+                    select(JobCheck.id).where(JobCheck.job_id == job_id, JobCheck.status.in_(("open", "failed")))
+                )
+                .scalars()
+                .all()
+            )
+            checks_map[job_id] = cnt
+
+        out_rows = [
+            {
+                "project": p.slug,
+                "id": j.job_key,
+                "stage": j.stage,
+                "round": j.round,
+                "decision": j.decision,
+                "verify_status": j.verify_status,
+                "draft_pr": j.draft_pr,
+                "active_seconds": j.active_seconds,
+                "wait_seconds": j.wait_seconds,
+                "skipped_gates": json.loads(j.skipped_gates_json),
+                "open_checks": checks_map.get(j.id, 0),
+                "pr": j.pr_url,
+            }
+            for j, p in rows
+        ]
+
+    if args.json:
+        print(json.dumps({"total_jobs": len(out_rows), "jobs": out_rows}, indent=2))
+        return 0
+
+    if not out_rows:
+        print("No jobs registered. Run `factory-kit register <repo>` or `factory-kit init`.")
+        return 0
+
+    print(f"Factory Kit stats: {len(out_rows)} job(s)")
+    for r in out_rows:
+        dur = (
+            f"active={_format_duration(r['active_seconds'])} (wait={_format_duration(r['wait_seconds'])})"
+            if r["active_seconds"] is not None
+            else "active=-"
+        )
+        draft = " [DRAFT]" if r["draft_pr"] else ""
+        ver = f" | verify={r['verify_status']}" if r["verify_status"] else ""
+        pr = f" {r['pr']}" if r["pr"] else ""
+        print(
+            f"  [{r['project']}] {r['id']} | stage={r['stage']}{draft} | rounds={r['round']} | "
+            f"decision={r['decision'] or '-'}{ver} | {dur} | open_checks={r['open_checks']}{pr}"
+        )
+    return 0
+
+
+def cmd_list_checks(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        ingest_all(session)
+        statuses = ("open", "failed", "verified") if args.status == "all" else ("open", "failed")
+        q = (
+            select(JobCheck, Job, Project)
+            .join(Job, JobCheck.job_id == Job.id)
+            .join(Project, Job.project_id == Project.id)
+            .where(JobCheck.status.in_(statuses))
+        )
+        if args.project:
+            q = q.where(Project.slug == args.project)
+        rows = session.execute(q.order_by(Project.slug, Job.job_key, JobCheck.id)).all()
+
+        items = [
+            {
+                "project": p.slug,
+                "job_id": j.job_key,
+                "stage": j.stage,
+                "pr": j.pr_url,
+                "ac": c.ac,
+                "status": c.status,
+                "text": c.text,
+                "how": c.how,
+            }
+            for c, j, p in rows
+        ]
+
+    if args.json:
+        print(json.dumps({"checks": items}, indent=2))
+        return 0
+
+    if not items:
+        print("No matching checks.")
+        return 0
+
+    for item in items:
+        pr = f" ({item['pr']})" if item["pr"] else ""
+        print(f"[{item['project']}] {item['job_id']} [{item['stage']}]{pr}")
+        print(f"  - [{item['status']}] {item['ac']}: {item['text']}")
+        if item["how"]:
+            print(f"    how: {item['how']}")
+    return 0
+
+
+def cmd_verify_check(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        sync_projects_from_config(session)
+        proj = _resolve_project_from_cwd(session, args.project)
+        res = mutate_repo_check(session, proj, args.job_id, args.ac, "verified", note=args.note)
+    print(json.dumps(res))
+    return 0
+
+
+def cmd_fail_check(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        sync_projects_from_config(session)
+        proj = _resolve_project_from_cwd(session, args.project)
+        res = mutate_repo_check(session, proj, args.job_id, args.ac, "failed", note=args.note)
+    print(json.dumps(res))
+    return 0
+
+
+def cmd_verify_all(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        sync_projects_from_config(session)
+        proj = _resolve_project_from_cwd(session, args.project)
+        res = verify_all_repo_checks(session, proj, args.job_id, note=args.note)
+    print(json.dumps(res))
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        projects = sync_projects_from_config(session)
+        targets = [p for p in projects if not args.project or p.slug == args.project]
+        if args.project and not targets:
+            raise KeyError(f"Project '{args.project}' not found")
+        if args.mark_merged and len(targets) != 1:
+            targets = [_resolve_project_from_cwd(session, args.project)]
+
+        results = [
+            sync_project(
+                session,
+                p,
+                dry_run=bool(args.dry_run),
+                mark_merged=args.mark_merged,
+                pr_url=args.pr,
+            )
+            for p in targets
+        ]
+    print(json.dumps({"results": results}, indent=2))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    worktree = Path(args.worktree).expanduser().resolve()
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        sync_projects_from_config(session)
+        proj = _resolve_project_from_cwd(session, args.project)
+        root = Path(proj.root_path).resolve()
+        local_cli = root / "factory" / "cli.py"
+        if local_cli.exists():
+            cmd = [sys.executable, str(local_cli), "--root", str(root), "verify", args.job_id, "--worktree", str(worktree)]
+            if args.base:
+                cmd.extend(["--base", args.base])
+            if args.timeout:
+                cmd.extend(["--timeout", str(args.timeout)])
+            proc = subprocess.run(cmd, cwd=str(root))
+            ingest_project(session, proj)
+            return proc.returncode
+
+        policy = load_repo_policy(root, stack_hint=proj.stack)
+        verify_cfg = policy.get("verify") or {}
+        commands = list(verify_cfg.get("commands") or [])
+        job_dir = root / "factory" / "jobs" / args.job_id
+        head_proc = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True)
+        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else "HEAD"
+        res = run_generic_verify(
+            worktree,
+            commands,
+            job_dir / "verify.md",
+            job_dir / "verify.log",
+            head_sha=head_sha,
+            base=args.base or proj.base_branch,
+            timeout=int(args.timeout or verify_cfg.get("timeout") or 600),
+        )
+        print(json.dumps({"job_id": args.job_id, **res}))
+        return 0 if res["status"] == "PASS" else 1
+
+
+def cmd_guard(_args: argparse.Namespace) -> int:
+    return run_guard_stdin()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="factory-kit", description="Shared multi-project factory control plane")
+    parser.add_argument("--version", action="version", version=f"factory-kit {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Auto-detect stack/forge and initialize factory/ in a repo")
+    p_init.add_argument("path", nargs="?", default=".", help="Target repo path (default: .)")
+    p_init.add_argument("--stack", choices=("python-ts", "dotnet", "generic"))
+    p_init.add_argument("--forge", choices=("github", "azure", "manual"))
+    p_init.add_argument("--base", help="Base branch (e.g. origin/dev or origin/main)")
+    p_init.add_argument("--slug")
+    p_init.add_argument("--name")
+    p_init.add_argument("--with-adr", action="store_true", help="Create docs/adr/TEMPLATE.md and README.md if missing")
+    p_init.add_argument("--local", action="store_true", help="Also copy .claude/agents and skills into the repo")
+    p_init.add_argument("--no-exclude", action="store_true", help="Do not update .git/info/exclude")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing config.json / project.md")
+
+    p_reg = sub.add_parser("register", help="Register an existing factory repo into ~/.factory-kit without editing it")
+    p_reg.add_argument("path")
+    p_reg.add_argument("--slug")
+    p_reg.add_argument("--name")
+    p_reg.add_argument("--stack", choices=("python-ts", "dotnet", "generic"))
+    p_reg.add_argument("--forge", choices=("github", "azure", "manual"))
+    p_reg.add_argument("--base")
+
+    p_ins = sub.add_parser("install", help="Install shared Claude Code agents, skill, and guard hook globally")
+    p_ins.add_argument("--claude-dir", help="Target Claude config dir (default: ~/.claude)")
+    p_ins.add_argument("--hook-command", help="Override command placed in settings.json PreToolUse")
+    p_ins.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("doctor", help="Check local toolchains, DB health, and Claude setup")
+
+    p_ing = sub.add_parser("ingest", help="Re-ingest board.json + events.jsonl into the shared database")
+    p_ing.add_argument("--project")
+
+    p_srv = sub.add_parser("serve", help="Run FastAPI dashboard + live SSE server")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8787)
+    p_srv.add_argument("--database-url")
+    p_srv.add_argument("--no-watch", action="store_true")
+
+    p_st = sub.add_parser("stats", help="Show cross-project job statistics")
+    p_st.add_argument("--project")
+    p_st.add_argument("--json", action="store_true")
+
+    p_lc = sub.add_parser("list-checks", help="List open/failed manual checks across projects")
+    p_lc.add_argument("--project")
+    p_lc.add_argument("--status", choices=("open", "all"), default="open")
+    p_lc.add_argument("--json", action="store_true")
+
+    p_vc = sub.add_parser("verify-check", help="Mark one open check verified")
+    p_vc.add_argument("job_id")
+    p_vc.add_argument("ac")
+    p_vc.add_argument("--project")
+    p_vc.add_argument("--note")
+
+    p_fc = sub.add_parser("fail-check", help="Mark one check failed")
+    p_fc.add_argument("job_id")
+    p_fc.add_argument("ac")
+    p_fc.add_argument("--project")
+    p_fc.add_argument("--note")
+
+    p_va = sub.add_parser("verify-all", help="Mark all open checks on a job verified")
+    p_va.add_argument("job_id")
+    p_va.add_argument("--project")
+    p_va.add_argument("--note")
+
+    p_sy = sub.add_parser("sync", help="Sync PR states across registered repos")
+    p_sy.add_argument("--project")
+    p_sy.add_argument("--dry-run", action="store_true")
+    p_sy.add_argument("--mark-merged")
+    p_sy.add_argument("--pr")
+
+    p_vf = sub.add_parser("verify", help="Run full verification for a job")
+    p_vf.add_argument("job_id")
+    p_vf.add_argument("--worktree", required=True)
+    p_vf.add_argument("--project")
+    p_vf.add_argument("--base")
+    p_vf.add_argument("--timeout", type=int)
+
+    sub.add_parser("guard", help="Run Claude Code PreToolUse guardrail hook from stdin")
+    return parser
+
+
+DISPATCH = {
+    "init": cmd_init,
+    "register": cmd_register,
+    "install": cmd_install,
+    "doctor": cmd_doctor,
+    "ingest": cmd_ingest,
+    "serve": cmd_serve,
+    "stats": cmd_stats,
+    "list-checks": cmd_list_checks,
+    "verify-check": cmd_verify_check,
+    "fail-check": cmd_fail_check,
+    "verify-all": cmd_verify_all,
+    "sync": cmd_sync,
+    "verify": cmd_verify,
+    "guard": cmd_guard,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return DISPATCH[args.command](args)
+    except (KeyError, ValueError, FileNotFoundError, PermissionError) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,357 @@
+import React, { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { X, ExternalLink, Check, AlertTriangle } from 'lucide-react';
+import { api, formatDuration } from '../api/client';
+import type { JobSummary } from '../types';
+
+interface JobDrawerProps {
+  job: JobSummary | null;
+  onClose: () => void;
+}
+
+type DrawerTab = 'overview' | 'spec' | 'build' | 'reviews' | 'verify' | 'checks';
+
+export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
+  const qc = useQueryClient();
+  const [tab, setTab] = useState<DrawerTab>('overview');
+  const [selectedReview, setSelectedReview] = useState<string>('');
+  const [selectedLogFile, setSelectedLogFile] = useState<string>('verify.log');
+  const [liveLogText, setLiveLogText] = useState<string>('');
+
+  const detailQuery = useQuery({
+    queryKey: ['job-detail', job?.project, job?.id],
+    queryFn: () => api.getJobDetail(job!.project, job!.id),
+    enabled: Boolean(job),
+  });
+
+  const detail = detailQuery.data;
+
+  const specArtifact = useQuery({
+    queryKey: ['artifact', job?.project, job?.id, 'spec.md'],
+    queryFn: () => api.getArtifact(job!.project, job!.id, 'spec.md'),
+    enabled: Boolean(job && tab === 'spec' && detail?.artifacts.includes('spec.md')),
+  });
+
+  const buildArtifact = useQuery({
+    queryKey: ['artifact', job?.project, job?.id, 'build.md'],
+    queryFn: () => api.getArtifact(job!.project, job!.id, 'build.md'),
+    enabled: Boolean(job && tab === 'build' && detail?.artifacts.includes('build.md')),
+  });
+
+  const verifyArtifact = useQuery({
+    queryKey: ['artifact', job?.project, job?.id, 'verify.md'],
+    queryFn: () => api.getArtifact(job!.project, job!.id, 'verify.md'),
+    enabled: Boolean(job && tab === 'verify' && detail?.artifacts.includes('verify.md')),
+  });
+
+  const reviewArtifact = useQuery({
+    queryKey: ['artifact', job?.project, job?.id, selectedReview],
+    queryFn: () => api.getArtifact(job!.project, job!.id, selectedReview),
+    enabled: Boolean(job && tab === 'reviews' && selectedReview),
+  });
+
+  const verifyMut = useMutation({
+    mutationFn: ({ ac }: { ac: string }) => api.verifyCheck(job!.project, job!.id, ac),
+    onSuccess: () => void qc.invalidateQueries(),
+  });
+
+  const failMut = useMutation({
+    mutationFn: ({ ac }: { ac: string }) => api.failCheck(job!.project, job!.id, ac, 'Marked failed from dashboard'),
+    onSuccess: () => void qc.invalidateQueries(),
+  });
+
+  const verifyAllMut = useMutation({
+    mutationFn: () => api.verifyAllChecks(job!.project, job!.id),
+    onSuccess: () => void qc.invalidateQueries(),
+  });
+
+  useEffect(() => {
+    setSelectedReview('');
+    setSelectedLogFile('verify.log');
+    setLiveLogText('');
+  }, [job?.project, job?.id]);
+
+  useEffect(() => {
+    if (!detail) return;
+    const revFiles = detail.artifacts.filter((a) => a.startsWith('round-') && a.endsWith('.md'));
+    if (revFiles.length > 0 && !selectedReview) {
+      setSelectedReview(revFiles[revFiles.length - 1]);
+    }
+  }, [detail, selectedReview]);
+
+  useEffect(() => {
+    if (!job || tab !== 'verify') return;
+    setLiveLogText('');
+    const es = new EventSource(
+      `/api/jobs/${encodeURIComponent(job.project)}/${encodeURIComponent(job.id)}/logs/stream?file=${encodeURIComponent(selectedLogFile)}`,
+    );
+    es.addEventListener('log', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as { chunk: string };
+        setLiveLogText((prev) => prev + parsed.chunk);
+      } catch {
+        // ignore parse issues
+      }
+    });
+    return () => es.close();
+  }, [job, tab, selectedLogFile]);
+
+  if (!job) return null;
+
+  const logFiles = detail?.artifacts.filter((a) => a.endsWith('.log')) ?? ['verify.log'];
+  const reviewFiles = detail?.artifacts.filter((a) => a.startsWith('round-') && a.endsWith('.md')) ?? [];
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs" onClick={onClose}>
+      <div
+        className="flex h-full w-full max-w-3xl flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between border-b border-zinc-800 px-5 py-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-xs text-zinc-200">{job.project}</span>
+              <span className="font-mono text-xs font-semibold text-indigo-300">{job.id}</span>
+              <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-xs text-indigo-200">{job.stage}</span>
+              {job.decision && (
+                <span
+                  className={`rounded px-2 py-0.5 text-xs font-medium ${
+                    job.decision === 'APPROVE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'
+                  }`}
+                >
+                  {job.decision}
+                </span>
+              )}
+            </div>
+            <h2 className="text-sm font-semibold text-zinc-100">{job.title}</h2>
+          </div>
+          <button onClick={onClose} className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex gap-1 border-b border-zinc-800 px-5 py-2 text-xs">
+          {(['overview', 'spec', 'build', 'reviews', 'verify', 'checks'] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => setTab(t)}
+              className={`rounded-md px-2.5 py-1 capitalize transition ${
+                tab === t ? 'bg-zinc-800 text-zinc-100 font-medium' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {t === 'verify' ? 'Verify & Log' : t === 'checks' ? `Checks (${detail?.checks.length ?? job.total_checks})` : t}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 text-xs">
+          {tab === 'overview' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                  <div className="text-zinc-500">Active time</div>
+                  <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
+                    {formatDuration(job.active_seconds)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                  <div className="text-zinc-500">Wait time</div>
+                  <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
+                    {formatDuration(job.wait_seconds)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                  <div className="text-zinc-500">Verify</div>
+                  <div className="mt-1 font-mono text-sm font-semibold">
+                    {job.verify_status ?? '—'} ({formatDuration(job.verify_duration_s)})
+                  </div>
+                </div>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                  <div className="text-zinc-500">Rounds</div>
+                  <div className="mt-1 font-mono text-sm font-semibold tabular-nums">{job.round}</div>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-3 space-y-1.5">
+                <div>
+                  <span className="text-zinc-500">Branch: </span>
+                  <span className="font-mono text-zinc-200">{job.branch || '—'}</span>
+                </div>
+                {job.idea && (
+                  <div>
+                    <span className="text-zinc-500">Idea slice: </span>
+                    <span className="font-mono text-zinc-200">
+                      {job.idea.slug} ({job.idea.n}/{job.idea.m})
+                    </span>
+                  </div>
+                )}
+                {job.pr && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-zinc-500">Pull Request: </span>
+                    <a
+                      href={job.pr}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+                    >
+                      {job.pr} <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              {detail?.events && detail.events.length > 0 && (
+                <div>
+                  <h3 className="mb-2 text-xs font-semibold text-zinc-300">Event timeline</h3>
+                  <div className="space-y-1.5">
+                    {detail.events.map((ev, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between gap-3 rounded border border-zinc-800/80 bg-zinc-900/40 px-3 py-1.5"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] text-indigo-300">{ev.event}</span>
+                          <span className="truncate font-mono text-[10px] text-zinc-400">
+                            {JSON.stringify(ev.data)}
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] text-zinc-500">{ev.ts}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === 'spec' && (
+            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+              {specArtifact.data?.content ?? (detail?.artifacts.includes('spec.md') ? 'Loading...' : 'No spec.md found.')}
+            </pre>
+          )}
+
+          {tab === 'build' && (
+            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+              {buildArtifact.data?.content ?? (detail?.artifacts.includes('build.md') ? 'Loading...' : 'No build.md found.')}
+            </pre>
+          )}
+
+          {tab === 'reviews' && (
+            <div className="space-y-3">
+              {reviewFiles.length === 0 ? (
+                <p className="text-zinc-500">No review reports recorded yet.</p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    {reviewFiles.map((rf) => (
+                      <button
+                        key={rf}
+                        onClick={() => setSelectedReview(rf)}
+                        className={`rounded border px-2 py-1 font-mono text-[11px] ${
+                          selectedReview === rf
+                            ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                        }`}
+                      >
+                        {rf}
+                      </button>
+                    ))}
+                  </div>
+                  <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+                    {reviewArtifact.data?.content ?? 'Loading...'}
+                  </pre>
+                </>
+              )}
+            </div>
+          )}
+
+          {tab === 'verify' && (
+            <div className="space-y-4">
+              {verifyArtifact.data?.content && (
+                <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+                  {verifyArtifact.data.content}
+                </pre>
+              )}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-zinc-300">Live log tail</span>
+                  <div className="flex gap-1.5">
+                    {logFiles.map((lf) => (
+                      <button
+                        key={lf}
+                        onClick={() => setSelectedLogFile(lf)}
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                          selectedLogFile === lf
+                            ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                        }`}
+                      >
+                        {lf}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-black p-3 font-mono text-[11px] text-emerald-300/90">
+                  {liveLogText || 'Waiting for log output...'}
+                </pre>
+              </div>
+            </div>
+          )}
+
+          {tab === 'checks' && (
+            <div className="space-y-3">
+              {detail && detail.checks.some((c) => c.status === 'open') && (
+                <div className="flex justify-end">
+                  <button
+                    onClick={() => verifyAllMut.mutate()}
+                    disabled={verifyAllMut.isPending}
+                    className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                  >
+                    Verify all open checks
+                  </button>
+                </div>
+              )}
+              {detail?.checks.length === 0 && <p className="text-zinc-500">No manual checks recorded.</p>}
+              {detail?.checks.map((c) => (
+                <div key={c.ac} className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-semibold text-zinc-200">{c.ac}</span>
+                    <span
+                      className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                        c.status === 'verified'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : c.status === 'failed'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                      }`}
+                    >
+                      {c.status}
+                    </span>
+                  </div>
+                  <p className="text-zinc-300">{c.text}</p>
+                  {c.how && <pre className="whitespace-pre-wrap rounded bg-zinc-950 p-2 font-mono text-[11px] text-zinc-400">{c.how}</pre>}
+                  {c.status !== 'verified' && (
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => verifyMut.mutate({ ac: c.ac })}
+                        className="inline-flex items-center gap-1 rounded bg-emerald-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-emerald-600"
+                      >
+                        <Check className="h-3 w-3" /> Verified
+                      </button>
+                      <button
+                        onClick={() => failMut.mutate({ ac: c.ac })}
+                        className="inline-flex items-center gap-1 rounded bg-rose-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-rose-600"
+                      >
+                        <AlertTriangle className="h-3 w-3" /> Failed
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

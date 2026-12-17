@@ -1,0 +1,440 @@
+"""File-locked board store helpers and SQLite/Postgres ingestor."""
+
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from factory_kit.config import (
+    detect_project,
+    load_global_config,
+    load_repo_policy,
+    utc_now_iso,
+    utc_today_str,
+)
+from factory_kit.db.models import Event, Job, JobCheck, JobReview, Project
+
+ACTIVE_STAGES = ("spec", "build", "review", "approve")
+WAIT_STAGES = ("spec-review", "needs-human", "pr-open")
+
+
+def parse_iso(ts: str) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        if ts.endswith("Z"):
+            ts = ts[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(ts)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.UTC)
+        return parsed
+    except ValueError:
+        return None
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def set_stage(job: dict[str, Any], new_stage: str, now_iso: str) -> tuple[str | None, str]:
+    old_stage = job.get("stage")
+    now_dt = parse_iso(now_iso)
+    if old_stage and old_stage != new_stage:
+        entered = parse_iso(str(job.get("stage_entered_at", "")))
+        if entered and now_dt:
+            elapsed = max(0, int((now_dt - entered).total_seconds()))
+            durations = job.setdefault("stage_durations", {})
+            durations[old_stage] = int(durations.get(old_stage, 0)) + elapsed
+        job["stage_entered_at"] = now_iso
+    elif not job.get("stage_entered_at"):
+        job["stage_entered_at"] = now_iso
+    job["stage"] = new_stage
+    return (str(old_stage) if old_stage is not None else None), new_stage
+
+
+class RepoBoardStore:
+    """Thread/process-safe JSON board + events.jsonl store inside one project repo."""
+
+    def __init__(self, root: Path, project_slug: str | None = None) -> None:
+        self.root = root.resolve()
+        self.factory_dir = self.root / "factory"
+        self.board_path = self.factory_dir / "board.json"
+        self.events_path = self.factory_dir / "events.jsonl"
+        self.lock_path = self.factory_dir / ".board.lock"
+        self.project_name = project_slug or self.root.name
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        self.factory_dir.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def _read_board_unlocked(self) -> dict[str, Any]:
+        if not self.board_path.exists():
+            return {"jobs": []}
+        raw = self.board_path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {"jobs": []}
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            raise ValueError(f"Invalid board.json schema at {self.board_path}")
+        return data
+
+    def _write_board_unlocked(self, data: dict[str, Any]) -> None:
+        atomic_write_text(self.board_path, json.dumps(data, indent=2) + "\n")
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        if not self.board_path.exists():
+            return []
+        with self._locked():
+            return list(self._read_board_unlocked()["jobs"])
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        with self._locked():
+            board = self._read_board_unlocked()
+            for j in board["jobs"]:
+                if j.get("id") == job_id:
+                    return j
+        raise KeyError(f"Job '{job_id}' not found in {self.board_path}")
+
+    def update_job(self, job_id: str, mutator: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+        with self._locked():
+            board = self._read_board_unlocked()
+            for idx, j in enumerate(board["jobs"]):
+                if j.get("id") == job_id:
+                    updated = mutator(j)
+                    board["jobs"][idx] = updated
+                    self._write_board_unlocked(board)
+                    return updated
+        raise KeyError(f"Job '{job_id}' not found in {self.board_path}")
+
+    def emit_event(self, job_id: str, event: str, data: dict[str, Any] | None = None, runtime: str = "claude-code") -> None:
+        record = {
+            "ts": utc_now_iso(),
+            "project": self.project_name,
+            "job_id": job_id,
+            "event": event,
+            "agent_runtime": runtime,
+            "data": data or {},
+        }
+        line = json.dumps(record, separators=(",", ":")) + "\n"
+        with self._locked():
+            self.events_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+
+
+def sync_projects_from_config(session: Session) -> list[Project]:
+    cfg = load_global_config()
+    now = utc_now_iso()
+    projects: list[Project] = []
+
+    for entry in cfg.get("projects", []):
+        slug = str(entry.get("slug") or "").strip()
+        root_str = str(entry.get("root_path") or "").strip()
+        if not slug or not root_str:
+            continue
+        root = Path(root_str).expanduser().resolve()
+        detected = detect_project(root) if root.exists() else {}
+        stack = str(entry.get("stack") or detected.get("stack") or "generic")
+        forge = str(entry.get("forge") or detected.get("forge") or "manual")
+        base_branch = str(entry.get("base_branch") or detected.get("base_branch") or "origin/dev")
+        name = str(entry.get("name") or detected.get("name") or slug)
+        policy = load_repo_policy(root, stack_hint=stack) if root.exists() else {}
+
+        proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+        if proj is None:
+            proj = Project(
+                slug=slug,
+                name=name,
+                root_path=str(root),
+                stack=stack,
+                forge=forge,
+                base_branch=base_branch,
+                policy_json=json.dumps(policy),
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(proj)
+            session.flush()
+        else:
+            proj.name = name
+            proj.root_path = str(root)
+            proj.stack = stack
+            proj.forge = forge
+            proj.base_branch = base_branch
+            proj.policy_json = json.dumps(policy)
+            proj.updated_at = now
+        projects.append(proj)
+
+    return projects
+
+
+def _compute_durations(raw_job: dict[str, Any]) -> tuple[int | None, int | None]:
+    durations = raw_job.get("stage_durations")
+    if not isinstance(durations, dict) or not durations:
+        return None, None
+    active = sum(int(durations.get(s, 0)) for s in ACTIVE_STAGES)
+    wait = sum(int(durations.get(s, 0)) for s in WAIT_STAGES)
+    return active, wait
+
+
+def ingest_project(session: Session, project: Project) -> dict[str, Any]:
+    root = Path(project.root_path)
+    factory_dir = root / "factory"
+    board_path = factory_dir / "board.json"
+    events_path = factory_dir / "events.jsonl"
+    now = utc_now_iso()
+
+    jobs_upserted = 0
+    if board_path.exists():
+        raw_text = board_path.read_text(encoding="utf-8").strip()
+        board = json.loads(raw_text) if raw_text else {"jobs": []}
+        raw_jobs = board.get("jobs", []) if isinstance(board, dict) else []
+
+        seen_keys: set[str] = set()
+        for raw_job in raw_jobs:
+            job_key = str(raw_job.get("id") or "").strip()
+            if not job_key:
+                continue
+            seen_keys.add(job_key)
+            idea = raw_job.get("idea") if isinstance(raw_job.get("idea"), dict) else None
+            verify = raw_job.get("verify") if isinstance(raw_job.get("verify"), dict) else None
+            active_s, wait_s = _compute_durations(raw_job)
+
+            job_row = session.execute(
+                select(Job).where(Job.project_id == project.id, Job.job_key == job_key)
+            ).scalar_one_or_none()
+
+            if job_row is None:
+                job_row = Job(project_id=project.id, job_key=job_key, title=str(raw_job.get("title") or job_key))
+                session.add(job_row)
+
+            job_row.title = str(raw_job.get("title") or job_key)
+            job_row.branch = str(raw_job.get("branch") or "")
+            job_row.worktree = str(raw_job.get("worktree") or "")
+            job_row.stage = str(raw_job.get("stage") or "spec")
+            job_row.round = int(raw_job.get("round") or 0)
+            job_row.ui = bool(raw_job.get("ui", False))
+            job_row.decision = raw_job.get("decision")
+            job_row.draft_pr = bool(raw_job.get("draft_pr", False))
+            job_row.pr_url = raw_job.get("pr")
+            job_row.note = str(raw_job.get("note") or "")
+            job_row.idea_slug = str(idea["slug"]) if idea and idea.get("slug") else None
+            job_row.idea_n = int(idea["n"]) if idea and idea.get("n") is not None else None
+            job_row.idea_m = int(idea["m"]) if idea and idea.get("m") is not None else None
+            job_row.current_round_head_sha = raw_job.get("current_round_head_sha")
+            job_row.verify_status = str(verify.get("status")) if verify and verify.get("status") else None
+            job_row.verify_duration_s = (
+                int(verify["duration_seconds"]) if verify and verify.get("duration_seconds") is not None else None
+            )
+            job_row.verify_json = json.dumps(verify) if verify is not None else None
+            job_row.active_seconds = active_s
+            job_row.wait_seconds = wait_s
+            job_row.stage_durations_json = json.dumps(raw_job.get("stage_durations") or {})
+            job_row.skipped_gates_json = json.dumps(raw_job.get("skipped_gates") or [])
+            job_row.reviews_json = json.dumps(raw_job.get("reviews") or {})
+            job_row.history_json = json.dumps(raw_job.get("history") or [])
+            job_row.started_at = raw_job.get("started_at")
+            job_row.stage_entered_at = raw_job.get("stage_entered_at")
+            job_row.updated_at = raw_job.get("updated") or now
+            session.flush()
+
+            # Rebuild review rows from history + current round
+            session.execute(delete(JobReview).where(JobReview.job_id == job_row.id))
+            recorded_rounds: set[tuple[int, str]] = set()
+            for hist in raw_job.get("history") or []:
+                if not isinstance(hist, dict):
+                    continue
+                rnd = int(hist.get("round") or 0)
+                sha = hist.get("head_sha")
+                for rev_name, verdict in (hist.get("reviews") or {}).items():
+                    key = (rnd, str(rev_name))
+                    recorded_rounds.add(key)
+                    session.add(
+                        JobReview(
+                            job_id=job_row.id,
+                            round=rnd,
+                            reviewer=str(rev_name),
+                            verdict=str(verdict),
+                            head_sha=str(sha) if sha else None,
+                            report_path=f"round-{rnd}/review-{rev_name}.md",
+                        )
+                    )
+            cur_rnd = int(raw_job.get("round") or 0)
+            if cur_rnd > 0:
+                for rev_name, verdict in (raw_job.get("reviews") or {}).items():
+                    key = (cur_rnd, str(rev_name))
+                    if key in recorded_rounds:
+                        continue
+                    session.add(
+                        JobReview(
+                            job_id=job_row.id,
+                            round=cur_rnd,
+                            reviewer=str(rev_name),
+                            verdict=str(verdict),
+                            head_sha=raw_job.get("current_round_head_sha"),
+                            report_path=f"round-{cur_rnd}/review-{rev_name}.md",
+                        )
+                    )
+
+            # Rebuild check rows
+            session.execute(delete(JobCheck).where(JobCheck.job_id == job_row.id))
+            for chk in raw_job.get("checks") or []:
+                if not isinstance(chk, dict):
+                    continue
+                session.add(
+                    JobCheck(
+                        job_id=job_row.id,
+                        ac=str(chk.get("ac") or ""),
+                        text=str(chk.get("text") or ""),
+                        how=str(chk.get("how") or ""),
+                        status=str(chk.get("status") or "open"),
+                        verified_date=chk.get("date"),
+                        note=chk.get("note"),
+                    )
+                )
+            jobs_upserted += 1
+
+    events_inserted = 0
+    if events_path.exists():
+        existing_hashes = set(
+            session.execute(select(Event.event_hash).where(Event.project_id == project.id)).scalars().all()
+        )
+        for idx, raw_line in enumerate(events_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ts = str(ev.get("ts") or "")
+            job_key = str(ev.get("job_id") or "")
+            event_name = str(ev.get("event") or "")
+            runtime = str(ev.get("agent_runtime") or "claude-code")
+            data_str = json.dumps(ev.get("data") or {}, sort_keys=True)
+            digest = hashlib.sha256(
+                f"{project.slug}|{idx}|{ts}|{job_key}|{event_name}|{data_str}".encode()
+            ).hexdigest()
+            if digest in existing_hashes:
+                continue
+            existing_hashes.add(digest)
+            session.add(
+                Event(
+                    project_id=project.id,
+                    job_key=job_key,
+                    ts=ts,
+                    event=event_name,
+                    agent_runtime=runtime,
+                    data_json=data_str,
+                    event_hash=digest,
+                )
+            )
+            events_inserted += 1
+
+    project.last_synced_at = now
+    project.updated_at = now
+    session.flush()
+    return {
+        "project": project.slug,
+        "jobs_upserted": jobs_upserted,
+        "events_inserted": events_inserted,
+    }
+
+
+def ingest_all(session: Session) -> list[dict[str, Any]]:
+    projects = sync_projects_from_config(session)
+    return [ingest_project(session, p) for p in projects]
+
+
+def mutate_repo_check(
+    session: Session,
+    project: Project,
+    job_key: str,
+    ac: str,
+    status: str,
+    note: str | None = None,
+) -> dict[str, Any]:
+    if status not in ("open", "verified", "failed"):
+        raise ValueError(f"Invalid check status '{status}'")
+    store = RepoBoardStore(Path(project.root_path), project_slug=project.slug)
+    today = utc_today_str()
+    ac_target = ac.strip()
+    found = [False]
+
+    def mut(job: dict[str, Any]) -> dict[str, Any]:
+        for c in job.get("checks", []):
+            if str(c.get("ac", "")).lower() == ac_target.lower():
+                c["status"] = status
+                c["date"] = today
+                if note is not None:
+                    c["note"] = note
+                found[0] = True
+                break
+        if not found[0]:
+            raise KeyError(f"Check '{ac_target}' not found on job '{job_key}'")
+        job["updated"] = utc_now_iso()
+        return job
+
+    updated = store.update_job(job_key, mut)
+    checks_md = store.factory_dir / "jobs" / job_key / "checks.md"
+    checks_md.parent.mkdir(parents=True, exist_ok=True)
+    note_suffix = f": {note}" if note else ""
+    with checks_md.open("a", encoding="utf-8") as fh:
+        fh.write(f"{today} {ac_target} {status}{note_suffix}\n")
+    store.emit_event(job_key, "check.updated", {"ac": ac_target, "status": status, "note": note or ""})
+    ingest_project(session, project)
+    open_remaining = sum(1 for c in updated.get("checks", []) if c.get("status") in ("open", "failed"))
+    return {"job_id": job_key, "ac": ac_target, "status": status, "open_remaining": open_remaining}
+
+
+def verify_all_repo_checks(
+    session: Session,
+    project: Project,
+    job_key: str,
+    note: str | None = None,
+) -> dict[str, Any]:
+    store = RepoBoardStore(Path(project.root_path), project_slug=project.slug)
+    today = utc_today_str()
+    count = [0]
+
+    def mut(job: dict[str, Any]) -> dict[str, Any]:
+        for c in job.get("checks", []):
+            if c.get("status") == "open":
+                c["status"] = "verified"
+                c["date"] = today
+                if note is not None:
+                    c["note"] = note
+                count[0] += 1
+        job["updated"] = utc_now_iso()
+        return job
+
+    updated = store.update_job(job_key, mut)
+    if count[0] > 0:
+        checks_md = store.factory_dir / "jobs" / job_key / "checks.md"
+        checks_md.parent.mkdir(parents=True, exist_ok=True)
+        note_suffix = f": {note}" if note else ""
+        with checks_md.open("a", encoding="utf-8") as fh:
+            fh.write(f"{today} ALL ({count[0]} checks) verified{note_suffix}\n")
+        store.emit_event(job_key, "check.updated", {"ac": "ALL", "status": "verified", "count": count[0], "note": note or ""})
+    ingest_project(session, project)
+    open_remaining = sum(1 for c in updated.get("checks", []) if c.get("status") in ("open", "failed"))
+    return {"job_id": job_key, "verified_count": count[0], "open_remaining": open_remaining}

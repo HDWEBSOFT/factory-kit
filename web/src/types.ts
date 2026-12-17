@@ -1,0 +1,109 @@
+export interface ProjectSummary {
+  slug: string;
+  name: string;
+  root_path: string;
+  stack: string;
+  forge: string;
+  base_branch: string;
+  total_jobs: number;
+  active_jobs: number;
+  needs_human: number;
+  open_checks: number;
+  last_synced_at: string | null;
+}
+
+export interface JobSummary {
+  project: string;
+  project_name: string;
+  stack: string;
+  forge: string;
+  id: string;
+  title: string;
+  branch: string;
+  worktree: string;
+  stage: string;
+  round: number;
+  ui: boolean;
+  decision: string | null;
+  draft_pr: boolean;
+  pr: string | null;
+  note: string;
+  idea: { slug: string; n: number; m: number } | null;
+  current_round_head_sha: string | null;
+  verify: Record<string, unknown> | null;
+  verify_status: string | null;
+  verify_duration_s: number | null;
+  active_seconds: number | null;
+  wait_seconds: number | null;
+  stage_durations: Record<string, number>;
+  skipped_gates: string[];
+  reviews: Record<string, string>;
+  history: Array<{ round: number; reviews: Record<string, string>; head_sha?: string }>;
+  open_checks: number;
+  total_checks: number;
+  started_at: string | null;
+  stage_entered_at: string | null;
+  updated: string | null;
+}
+
+export interface JobCheckItem {
+  project: string;
+  project_name?: string;
+  job_id: string;
+  job_title?: string;
+  stage?: string;
+  pr?: string | null;
+  ac: string;
+  text: string;
+  how: string;
+  status: string;
+  date: string | null;
+  note: string | null;
+}
+
+export interface JobDetail extends JobSummary {
+  checks: Array<{
+    ac: string;
+    text: string;
+    how: string;
+    status: string;
+    date: string | null;
+    note: string | null;
+  }>;
+  review_rows: Array<{
+    round: number;
+    reviewer: string;
+    verdict: string;
+    head_sha: string | null;
+    report_path: string | null;
+  }>;
+  events: Array<{
+    ts: string;
+    event: string;
+    agent_runtime: string;
+    data: Record<string, unknown>;
+  }>;
+  artifacts: string[];
+}
+
+export interface StatsResponse {
+  total_jobs: number;
+  merged_jobs: number;
+  first_round_pass_rate: number;
+  avg_active_seconds: number | null;
+  avg_verify_seconds: number | null;
+  escalated_jobs: number;
+  open_checks: number;
+  by_project: Array<{
+    slug: string;
+    name: string;
+    stack: string;
+    total: number;
+    merged: number;
+    first_round_rate: number;
+    escalated: number;
+    avg_active_seconds: number | null;
+    avg_verify_seconds: number | null;
+  }>;
+  escalation_triggers: Array<{ trigger: string; count: number }>;
+}

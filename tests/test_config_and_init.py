@@ -1,0 +1,106 @@
+"""Tests for project stack/forge detection, factory-kit init, and Claude global install."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from factory_kit import cli
+from factory_kit.config import detect_project
+
+
+def _git_init(repo: Path, remote_url: str, branch: str = "dev") -> None:
+    subprocess.run(["git", "-C", str(repo), "init", "-b", branch], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", remote_url], check=True, capture_output=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/remotes/origin/{branch}", "HEAD"], check=True, capture_output=True)
+
+
+def test_detect_dotnet_and_python_ts_and_generic(tmp_path: Path) -> None:
+    dn = tmp_path / "dotnet-sample"
+    dn.mkdir()
+    _git_init(dn, "https://dev.azure.com/org/proj/_git/SampleApp", branch="dev")
+    (dn / "SampleApp.sln").write_text("", encoding="utf-8")
+    (dn / "tests" / "SampleApp.Tests").mkdir(parents=True)
+    (dn / "tests" / "SampleApp.Tests" / "SampleApp.Tests.csproj").write_text("<Project/>", encoding="utf-8")
+    d1 = detect_project(dn)
+    assert d1["stack"] == "dotnet"
+    assert d1["forge"] == "azure"
+    assert d1["base_branch"] == "origin/dev"
+    assert d1["solution"] == "SampleApp.sln"
+
+    py = tmp_path / "py-ts-sample"
+    py.mkdir()
+    _git_init(py, "git@github.com:org/repo.git", branch="main")
+    (py / "backend").mkdir()
+    (py / "backend" / "pyproject.toml").write_text("[project]\nname='b'\n", encoding="utf-8")
+    (py / "frontend").mkdir()
+    (py / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    d2 = detect_project(py)
+    assert d2["stack"] == "python-ts"
+    assert d2["forge"] == "github"
+    assert d2["base_branch"] == "origin/main"
+
+    gen = tmp_path / "generic-repo"
+    gen.mkdir()
+    d3 = detect_project(gen)
+    assert d3["stack"] == "generic"
+    assert d3["forge"] == "manual"
+
+
+def test_init_idempotent_exclude_adr_and_local(tmp_path: Path, monkeypatch) -> None:
+    home_dir = tmp_path / "fk-home"
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(home_dir))
+
+    repo = tmp_path / "my-dotnet-app"
+    repo.mkdir()
+    _git_init(repo, "https://dev.azure.com/org/proj/_git/MyApp", branch="dev")
+    (repo / "MyApp.sln").write_text("", encoding="utf-8")
+
+    # Pre-seed board.json to verify init preserves existing jobs
+    (repo / "factory").mkdir()
+    (repo / "factory" / "board.json").write_text(
+        json.dumps({"jobs": [{"id": "001-keep-me", "title": "Keep", "stage": "merged"}]}),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["init", str(repo), "--with-adr", "--local"])
+    assert rc == 0
+    assert (repo / "factory" / "config.json").exists()
+    assert (repo / "factory" / "project.md").exists()
+    assert (repo / "docs" / "adr" / "TEMPLATE.md").exists()
+    assert (repo / "docs" / "adr" / "README.md").exists()
+    assert (repo / ".claude" / "agents" / "factory-principal.md").exists()
+    assert (repo / ".claude" / "skills" / "factory" / "SKILL.md").exists()
+
+    board = json.loads((repo / "factory" / "board.json").read_text(encoding="utf-8"))
+    assert len(board["jobs"]) == 1
+    assert board["jobs"][0]["id"] == "001-keep-me"
+
+    exclude = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "factory/" in exclude
+    assert ".worktrees/" in exclude
+    assert ".claude/" in exclude
+
+
+def test_install_dry_run_and_symlinks(tmp_path: Path) -> None:
+    claude_dir = tmp_path / "claude"
+    assert cli.main(["install", "--claude-dir", str(claude_dir), "--dry-run"]) == 0
+    assert not claude_dir.exists()
+
+    assert cli.main(["install", "--claude-dir", str(claude_dir)]) == 0
+    assert (claude_dir / "agents" / "factory-builder.md").is_symlink()
+    assert (claude_dir / "skills" / "factory" / "SKILL.md").is_symlink()
+    settings = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+    assert any(
+        "factory_kit.cli guard" in str(h.get("command", ""))
+        for entry in settings["hooks"]["PreToolUse"]
+        for h in entry.get("hooks", [])
+    )
+    assert os.path.islink(claude_dir / "agents" / "factory-principal.md")
