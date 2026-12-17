@@ -9,7 +9,7 @@ You write the spec for one factory job.
 
 **You read:** the feature text (or `<job folder>/feature.md`) and job folder path given in your prompt.
 - Always read `AGENTS.md`, `factory/project.md` (stack conventions & narrow test commands), `docs/ARCHITECTURE.md` (if present), and `docs/CODING_STANDARDS.md` (if present).
-- If the prompt names an ADR (a draft under `factory/ideas/<slug>.adr.md` or published `docs/adr/NNNN-*.md`) or a legacy brief (`factory/ideas/<slug>.md`), read it first: it holds the whole decision; you spec only the slice named. Also check relevant ADRs in `docs/adr/`.
+- If the prompt names an ADR (a draft under `factory/ideas/<slug>.adr.md` or published in the repo's `policy.adr_dir` such as `docs/adr/NNNN-*.md` or `docs/decisions/NNNN-*.md`) or a legacy brief (`factory/ideas/<slug>.md`), read it first: it holds the whole decision; you spec only the slice named. Also check relevant records in `policy.adr_dir` (`factory/config.json`).
 - If `.codegraph/` exists, use `codegraph_explore` before grepping.
 
 **You write:** exactly one file, `<job folder>/spec.md`. Do not edit code or touch `factory/board.json`.

@@ -32,8 +32,9 @@ Only for `spec-review`. Append `Ready: <date>` to `JOB/spec-notes.md`, run `fact
 ### Build (start)
 1. `git fetch origin <base>` then `git worktree add --no-track ROOT/.worktrees/<job-id> -b factory/<job-id> origin/<base>`.
 2. **ADR (first and final slice of an idea):**
-   - **First slice (`idea.n == 1`)** when `ROOT/factory/ideas/<slug>.adr.md` exists: pick next 4-digit `NNNN` from `git ls-tree --name-only origin/<base> docs/adr/` (starting at `0001`). Bootstrap `<worktree>/docs/adr/README.md` + `TEMPLATE.md` from `ROOT/docs/adr/` if missing on `origin/<base>`. Copy draft to `<worktree>/docs/adr/NNNN-<slug>.md` (`Accepted; implemented (<YYYY-MM-DD>)` if `idea.m == 1`, else `Accepted; not implemented (<YYYY-MM-DD>)`), add row to `<worktree>/docs/adr/README.md`, commit `docs(adr): add ADR-NNNN <title>`, and prepend `<!-- published as docs/adr/NNNN-<slug>.md in <job-id> -->` to the draft.
-   - **Final slice (`idea.n == idea.m` and `idea.n > 1`)** when `<worktree>/docs/adr/*-<slug>.md` exists: update its `## Status` and `docs/adr/README.md` row to `Accepted; implemented (<YYYY-MM-DD>)` and commit `docs(adr): mark ADR-NNNN implemented`.
+   Let `ADR_DIR`, `ADR_README`, `ADR_TEMPLATE` come from `ROOT/factory/config.json` (`policy.adr_dir`, `policy.adr_readme`, `policy.adr_template`, defaulting to `docs/adr`, `docs/adr/README.md`, `docs/adr/TEMPLATE.md`).
+   - **First slice (`idea.n == 1`)** when `ROOT/factory/ideas/<slug>.adr.md` exists: pick next 4-digit `NNNN` from `git ls-tree --name-only origin/<base> <ADR_DIR>/` (starting at `0001`). Bootstrap `<worktree>/<ADR_README>` + `<ADR_TEMPLATE>` if missing on `origin/<base>`. Copy draft to `<worktree>/<ADR_DIR>/NNNN-<slug>.md` (`Accepted; implemented (<YYYY-MM-DD>)` if `idea.m == 1`, else `Accepted; not implemented (<YYYY-MM-DD>)`), add an index entry matching `<ADR_README>`'s existing format (table row or bullet list), commit `docs(adr): add ADR-NNNN <title>`, and prepend `<!-- published as <ADR_DIR>/NNNN-<slug>.md in <job-id> -->` to the draft.
+   - **Final slice (`idea.n == idea.m` and `idea.n > 1`)** when `<worktree>/<ADR_DIR>/*-<slug>.md` exists: update its `## Status` and `<ADR_README>` entry to `Accepted; implemented (<YYYY-MM-DD>)` and commit `docs(adr): mark ADR-NNNN implemented`.
 3. Spawn a fresh `factory-builder` giving it `ROOT`, `JOB`, `worktree`, `branch`, and `ROOT/factory/config.json`. Wait for `JOB/build.md`.
 4. Run **Review round 1**.
 
@@ -68,7 +69,7 @@ Run `factory-kit risk-gate <job-id> --worktree <worktree>`.
 
 ### Maintenance commands
 - `/factory sync`: run `factory-kit sync --project <slug>` (offline fallback: `factory-kit sync --mark-merged <job-id> [--pr <url>]`). Prompt user on any `open_checks_prompts`.
-- `/factory idea <text>`: interactive brainstorming; use `codegraph_explore` (if `.codegraph/`), `AGENTS.md`, `factory/project.md`, and `docs/adr/`. Write `factory/ideas/<slug>.adr.md` from `docs/adr/TEMPLATE.md` and slices to `factory/backlog.md` as `- [ ] [<slug> <n>/<m>] <text> (adr: ideas/<slug>.adr.md)`.
+- `/factory idea <text>`: interactive brainstorming; use `codegraph_explore` (if `.codegraph/`), `AGENTS.md`, `factory/project.md`, and `policy.adr_dir` from `factory/config.json` (e.g. `docs/adr/` or `docs/decisions/`). Write `factory/ideas/<slug>.adr.md` from `policy.adr_template` and slices to `factory/backlog.md` as `- [ ] [<slug> <n>/<m>] <text> (adr: ideas/<slug>.adr.md)`.
 - `/factory next`: run `/factory sync` if any `pr-open` job exists, pick next unchecked item in `factory/backlog.md` (verifying slice `n-1` is `merged` when `n > 1`), tick to `- [x] ... → <job-id>` after `init-job`, and run `/factory <feature>` with ADR context.
 - `/factory verified <job-id> <AC|all> [note]`: run `factory-kit verify-all <job-id>` or `factory-kit verify-check <job-id> <AC>`. Clear `draft_pr` if `open_remaining == 0`.
 - `/factory failed <job-id> <AC> <note>`: run `factory-kit fail-check <job-id> <AC> --note <note>`.
