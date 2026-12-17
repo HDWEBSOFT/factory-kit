@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from factory_kit import cli
-from factory_kit.config import detect_project
+from factory_kit.config import build_repo_config_dict, detect_project
 
 
 def _git_init(repo: Path, remote_url: str, branch: str = "dev") -> None:
@@ -104,3 +104,41 @@ def test_install_dry_run_and_symlinks(tmp_path: Path) -> None:
         for h in entry.get("hooks", [])
     )
     assert os.path.islink(claude_dir / "agents" / "factory-principal.md")
+
+
+def test_detect_dotnet_slnx_multi_test_and_hybrid_frontend(tmp_path: Path) -> None:
+    repo = tmp_path / "hybrid-app"
+    repo.mkdir()
+    _git_init(repo, "git@github.com:org/hybrid-app.git", branch="dev")
+    (repo / "HybridApp.slnx").write_text("<Solution/>", encoding="utf-8")
+    for proj in (
+        "tests/HybridApp.UnitTests/HybridApp.UnitTests.csproj",
+        "tests/HybridApp.ArchitectureTests/HybridApp.ArchitectureTests.csproj",
+        "tests/HybridApp.IntegrationTests/HybridApp.IntegrationTests.csproj",
+        "tests/HybridApp.TestSupport/HybridApp.TestSupport.csproj",
+    ):
+        p = repo / proj
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("<Project/>", encoding="utf-8")
+
+    (repo / "frontend").mkdir()
+    (repo / "frontend" / "package.json").write_text('{"name": "hybrid-fe"}', encoding="utf-8")
+
+    detected = detect_project(repo)
+    assert detected["stack"] == "dotnet"
+    assert detected["forge"] == "github"
+    assert detected["base_branch"] == "origin/dev"
+    assert detected["solution"] == "HybridApp.slnx"
+    assert detected["has_frontend"] is True
+    assert detected["test_projects"] == [
+        "tests/HybridApp.ArchitectureTests/HybridApp.ArchitectureTests.csproj",
+        "tests/HybridApp.UnitTests/HybridApp.UnitTests.csproj",
+    ]
+
+    cfg = build_repo_config_dict(detected)
+    assert cfg["verify"]["solution"] == "HybridApp.slnx"
+    assert cfg["verify"]["test_projects"] == detected["test_projects"]
+    assert cfg["verify"]["frontend_dir"] == "frontend"
+    assert cfg["verify"]["frontend_commands"] == ["npm --prefix frontend test"]
+    assert "frontend/**/*.tsx" in cfg["policy"]["ui_globs"]
+    assert "frontend/tests/**" in cfg["policy"]["test_ignore_globs"]
