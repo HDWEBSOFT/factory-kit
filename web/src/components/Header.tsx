@@ -1,12 +1,16 @@
-import React from 'react';
-import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon, Eye, EyeOff, Check } from 'lucide-react';
 import type { ProjectSummary } from '../types';
 import type { ThemeMode } from '../App';
 
 export type TabKey = 'board' | 'checks' | 'analytics';
 
 interface HeaderProps {
-  projects: ProjectSummary[];
+  allProjects: ProjectSummary[];
+  visibleProjects: ProjectSummary[];
+  hiddenProjects: string[];
+  onToggleHideProject: (slug: string) => void;
+  onShowAllProjects: () => void;
   selectedProject: string;
   onSelectProject: (slug: string) => void;
   activeTab: TabKey;
@@ -20,7 +24,11 @@ interface HeaderProps {
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  projects,
+  allProjects,
+  visibleProjects,
+  hiddenProjects,
+  onToggleHideProject,
+  onShowAllProjects,
   selectedProject,
   onSelectProject,
   activeTab,
@@ -32,6 +40,33 @@ export const Header: React.FC<HeaderProps> = ({
   theme,
   onToggleTheme,
 }) => {
+  const [visibilityOpen, setVisibilityOpen] = useState(false);
+  const visibilityRef = useRef<HTMLDivElement | null>(null);
+  const hiddenSet = new Set(hiddenProjects);
+
+  useEffect(() => {
+    if (!visibilityOpen) return;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      if (visibilityRef.current && !visibilityRef.current.contains(e.target as Node)) {
+        setVisibilityOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVisibilityOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [visibilityOpen]);
+
   return (
     <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white/90 backdrop-blur dark:border-zinc-800/80 dark:bg-zinc-950/90">
       <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -53,36 +88,116 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-100/80 p-1 dark:border-zinc-800 dark:bg-zinc-900/70">
-            <button
-              onClick={() => onSelectProject('all')}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                selectedProject === 'all'
-                  ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
-                  : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
-              }`}
-            >
-              All ({projects.reduce((acc, p) => acc + p.total_jobs, 0)})
-            </button>
-            {projects.map((p) => (
+          <div ref={visibilityRef} className="relative flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-100/80 p-1 dark:border-zinc-800 dark:bg-zinc-900/70">
+              {visibleProjects.length > 1 && (
+                <button
+                  onClick={() => onSelectProject('all')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    selectedProject === 'all'
+                      ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
+                      : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  All ({visibleProjects.reduce((acc, p) => acc + p.total_jobs, 0)})
+                </button>
+              )}
+              {visibleProjects.length === 0 && allProjects.length > 0 && (
+                <span className="px-2.5 py-1 text-xs text-zinc-500 dark:text-zinc-400">No projects shown</span>
+              )}
+              {visibleProjects.map((p) => {
+                const isActive = visibleProjects.length === 1 || selectedProject === p.slug;
+                return (
+                  <button
+                    key={p.slug}
+                    onClick={() => onSelectProject(p.slug)}
+                    className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                      isActive
+                        ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
+                        : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    <span>{p.name}</span>
+                    <span className="tabular-nums text-[10px] text-zinc-500 dark:text-zinc-400">{p.total_jobs}</span>
+                    {p.active_jobs > 0 && (
+                      <span className="rounded bg-indigo-100 px-1 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                        {p.active_jobs} active
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {allProjects.length > 0 && (
               <button
-                key={p.slug}
-                onClick={() => onSelectProject(p.slug)}
-                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                  selectedProject === p.slug
-                    ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
-                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                type="button"
+                onClick={() => setVisibilityOpen((prev) => !prev)}
+                aria-label="Project visibility"
+                aria-expanded={visibilityOpen}
+                title="Show or hide projects"
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition ${
+                  visibilityOpen
+                    ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/50 dark:bg-indigo-500/15 dark:text-indigo-200'
+                    : 'border-zinc-200 bg-white text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
                 }`}
               >
-                <span>{p.name}</span>
-                <span className="tabular-nums text-[10px] text-zinc-500 dark:text-zinc-400">{p.total_jobs}</span>
-                {p.active_jobs > 0 && (
-                  <span className="rounded bg-indigo-100 px-1 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
-                    {p.active_jobs} active
-                  </span>
-                )}
+                {hiddenProjects.length > 0 ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
               </button>
-            ))}
+            )}
+
+            {visibilityOpen && allProjects.length > 0 && (
+              <div className="absolute left-0 top-full z-40 mt-2 w-64 rounded-xl border border-zinc-200 bg-white p-2 shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="mb-1.5 flex items-center justify-between px-2 py-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Visible projects
+                  </span>
+                  {hiddenProjects.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onShowAllProjects}
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+                    >
+                      Show all
+                    </button>
+                  )}
+                </div>
+                <div className="space-y-0.5">
+                  {allProjects.map((p) => {
+                    const isHidden = hiddenSet.has(p.slug);
+                    return (
+                      <button
+                        key={p.slug}
+                        type="button"
+                        onClick={() => onToggleHideProject(p.slug)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition hover:bg-zinc-100 dark:hover:bg-zinc-800/80 ${
+                          isHidden ? 'text-zinc-400 dark:text-zinc-500' : 'text-zinc-800 dark:text-zinc-200'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                              isHidden
+                                ? 'border-zinc-300 bg-transparent dark:border-zinc-700'
+                                : 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
+                            }`}
+                          >
+                            {isHidden ? <EyeOff className="h-2.5 w-2.5" /> : <Check className="h-2.5 w-2.5" />}
+                          </span>
+                          <span className="truncate font-medium">{p.name}</span>
+                        </span>
+                        <span className="shrink-0 tabular-nums text-[11px] text-zinc-400 dark:text-zinc-500">
+                          {p.total_jobs}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-2 border-t border-zinc-200 px-2 pt-2 text-[11px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                  Hides projects from this browser for clean screenshots.
+                </p>
+              </div>
+            )}
           </div>
         </div>
 

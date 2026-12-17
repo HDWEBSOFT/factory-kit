@@ -120,6 +120,12 @@ def _safe_artifact_path(project_root: Path, job_key: str, rel_path: str) -> Path
     return candidate
 
 
+def _parse_csv_slugs(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
     engine = create_db_engine(database_url)
     session_factory = make_session_factory(engine)
@@ -252,6 +258,7 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
     @app.get("/api/jobs")
     def list_jobs(
         project: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
         stage: str | None = Query(default=None),
         decision: str | None = Query(default=None),
         q: str | None = Query(default=None),
@@ -260,6 +267,9 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
             stmt = select(Job, Project).join(Project, Job.project_id == Project.id)
             if project and project != "all":
                 stmt = stmt.where(Project.slug == project)
+            excluded = _parse_csv_slugs(exclude)
+            if excluded:
+                stmt = stmt.where(Project.slug.notin_(excluded))
             if stage and stage != "all":
                 stmt = stmt.where(Job.stage == stage)
             if decision and decision != "all":
@@ -401,6 +411,7 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
     @app.get("/api/checks")
     def list_checks(
         project: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
         status: str = Query(default="open"),
     ) -> dict[str, Any]:
         with session_factory() as session:
@@ -413,6 +424,9 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
             )
             if project and project != "all":
                 stmt = stmt.where(Project.slug == project)
+            excluded = _parse_csv_slugs(exclude)
+            if excluded:
+                stmt = stmt.where(Project.slug.notin_(excluded))
             rows = session.execute(stmt.order_by(Project.slug, Job.job_key, JobCheck.id)).all()
             return {
                 "checks": [
@@ -491,18 +505,24 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
         return res
 
     @app.get("/api/stats")
-    def api_stats(project: str | None = Query(default=None)) -> dict[str, Any]:
+    def api_stats(
+        project: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
+    ) -> dict[str, Any]:
         with session_factory() as session:
+            excluded = _parse_csv_slugs(exclude)
             stmt = select(Job, Project).join(Project, Job.project_id == Project.id)
             if project and project != "all":
                 stmt = stmt.where(Project.slug == project)
+            if excluded:
+                stmt = stmt.where(Project.slug.notin_(excluded))
             rows = session.execute(stmt).all()
 
-            ev_stmt = select(Event)
+            ev_stmt = select(Event).join(Project, Event.project_id == Project.id)
             if project and project != "all":
-                proj_row = session.execute(select(Project).where(Project.slug == project)).scalar_one_or_none()
-                if proj_row is not None:
-                    ev_stmt = ev_stmt.where(Event.project_id == proj_row.id)
+                ev_stmt = ev_stmt.where(Project.slug == project)
+            if excluded:
+                ev_stmt = ev_stmt.where(Project.slug.notin_(excluded))
             events = session.execute(ev_stmt).scalars().all()
 
             trigger_counts: Counter[str] = Counter()
@@ -519,9 +539,18 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
             active_vals = [j.active_seconds for j, _ in rows if j.active_seconds is not None]
             verify_vals = [j.verify_duration_s for j, _ in rows if j.verify_duration_s is not None]
             escalated_jobs = sum(1 for j, _ in rows if j.decision == "ESCALATE")
-            open_checks_total = len(
-                session.execute(select(JobCheck.id).where(JobCheck.status.in_(("open", "failed")))).scalars().all()
+
+            checks_stmt = (
+                select(JobCheck.id)
+                .join(Job, JobCheck.job_id == Job.id)
+                .join(Project, Job.project_id == Project.id)
+                .where(JobCheck.status.in_(("open", "failed")))
             )
+            if project and project != "all":
+                checks_stmt = checks_stmt.where(Project.slug == project)
+            if excluded:
+                checks_stmt = checks_stmt.where(Project.slug.notin_(excluded))
+            open_checks_total = len(session.execute(checks_stmt).scalars().all())
 
             by_project: dict[str, dict[str, Any]] = {}
             for j, p in rows:

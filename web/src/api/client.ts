@@ -13,9 +13,10 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getProjects: () => fetchJson<{ projects: ProjectSummary[] }>('/api/projects'),
-  getJobs: (params: { project?: string; stage?: string; decision?: string; q?: string }) => {
+  getJobs: (params: { project?: string; exclude?: string[]; stage?: string; decision?: string; q?: string }) => {
     const sp = new URLSearchParams();
     if (params.project && params.project !== 'all') sp.set('project', params.project);
+    if (params.exclude && params.exclude.length > 0) sp.set('exclude', params.exclude.join(','));
     if (params.stage && params.stage !== 'all') sp.set('stage', params.stage);
     if (params.decision && params.decision !== 'all') sp.set('decision', params.decision);
     if (params.q) sp.set('q', params.q);
@@ -27,9 +28,10 @@ export const api = {
     fetchJson<{ path: string; content: string; size: number }>(
       `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/artifacts/${artifactPath}`,
     ),
-  getChecks: (project?: string, status: string = 'open') => {
+  getChecks: (project?: string, status: string = 'open', exclude?: string[]) => {
     const sp = new URLSearchParams({ status });
     if (project && project !== 'all') sp.set('project', project);
+    if (exclude && exclude.length > 0) sp.set('exclude', exclude.join(','));
     return fetchJson<{ checks: JobCheckItem[] }>(`/api/checks?${sp.toString()}`);
   },
   verifyCheck: (project: string, jobId: string, ac: string, note?: string) =>
@@ -50,9 +52,10 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ note: note || null }),
     }),
-  getStats: (project?: string) => {
+  getStats: (project?: string, exclude?: string[]) => {
     const sp = new URLSearchParams();
     if (project && project !== 'all') sp.set('project', project);
+    if (exclude && exclude.length > 0) sp.set('exclude', exclude.join(','));
     return fetchJson<StatsResponse>(`/api/stats?${sp.toString()}`);
   },
   syncAll: () => fetchJson('/api/sync-all', { method: 'POST' }),

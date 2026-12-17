@@ -1,5 +1,6 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Eye } from 'lucide-react';
 import { api, useBoardStream } from './api/client';
 import { AnalyticsView } from './components/AnalyticsView';
 import { BoardView } from './components/BoardView';
@@ -10,10 +11,33 @@ import type { JobSummary } from './types';
 
 export type ThemeMode = 'light' | 'dark';
 
+const HIDDEN_PROJECTS_STORAGE_KEY = 'factory-kit-hidden-projects';
+
+function loadHiddenProjects(): string[] {
+  try {
+    const raw = localStorage.getItem(HIDDEN_PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function saveHiddenProjects(slugs: string[]): void {
+  try {
+    localStorage.setItem(HIDDEN_PROJECTS_STORAGE_KEY, JSON.stringify(slugs));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export const App: React.FC = () => {
   const qc = useQueryClient();
   const connected = useBoardStream();
   const [selectedProject, setSelectedProject] = useState<string>('all');
+  const [hiddenProjects, setHiddenProjects] = useState<string[]>(loadHiddenProjects);
   const [activeTab, setActiveTab] = useState<TabKey>('board');
   const [selectedJob, setSelectedJob] = useState<JobSummary | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() =>
@@ -29,25 +53,72 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const toggleHideProject = useCallback((slug: string) => {
+    setHiddenProjects((prev) => {
+      const exists = prev.includes(slug);
+      const next = exists ? prev.filter((item) => item !== slug) : [...prev, slug];
+      saveHiddenProjects(next);
+      return next;
+    });
+  }, []);
+
+  const showAllProjects = useCallback(() => {
+    setHiddenProjects([]);
+    saveHiddenProjects([]);
+  }, []);
+
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.getProjects,
   });
 
+  const projects = useMemo(() => projectsQuery.data?.projects ?? [], [projectsQuery.data]);
+  const hiddenSet = useMemo(() => new Set(hiddenProjects), [hiddenProjects]);
+  const visibleProjects = useMemo(
+    () => projects.filter((p) => !hiddenSet.has(p.slug)),
+    [projects, hiddenSet],
+  );
+  const activeExcluded = useMemo(
+    () =>
+      projects
+        .filter((p) => hiddenSet.has(p.slug))
+        .map((p) => p.slug)
+        .sort(),
+    [projects, hiddenSet],
+  );
+
+  useEffect(() => {
+    if (selectedProject !== 'all' && hiddenSet.has(selectedProject)) {
+      setSelectedProject('all');
+    }
+    if (selectedJob && hiddenSet.has(selectedJob.project)) {
+      setSelectedJob(null);
+    }
+  }, [hiddenSet, selectedProject, selectedJob]);
+
+  const allHidden = projects.length > 0 && visibleProjects.length === 0;
+  const effectiveProject =
+    selectedProject === 'all' && activeExcluded.length > 0 && visibleProjects.length === 1
+      ? visibleProjects[0].slug
+      : selectedProject;
+  const effectiveExclude = effectiveProject === 'all' ? activeExcluded : [];
+
   const jobsQuery = useQuery({
-    queryKey: ['jobs', selectedProject],
-    queryFn: () => api.getJobs({ project: selectedProject }),
+    queryKey: ['jobs', effectiveProject, effectiveExclude],
+    queryFn: () => api.getJobs({ project: effectiveProject, exclude: effectiveExclude }),
+    enabled: !allHidden,
   });
 
   const checksQuery = useQuery({
-    queryKey: ['checks', selectedProject],
-    queryFn: () => api.getChecks(selectedProject, 'open'),
+    queryKey: ['checks', effectiveProject, effectiveExclude],
+    queryFn: () => api.getChecks(effectiveProject, 'open', effectiveExclude),
+    enabled: !allHidden,
   });
 
   const statsQuery = useQuery({
-    queryKey: ['stats', selectedProject],
-    queryFn: () => api.getStats(selectedProject),
-    enabled: activeTab === 'analytics',
+    queryKey: ['stats', effectiveProject, effectiveExclude],
+    queryFn: () => api.getStats(effectiveProject, effectiveExclude),
+    enabled: activeTab === 'analytics' && !allHidden,
   });
 
   const syncMut = useMutation({
@@ -55,14 +126,30 @@ export const App: React.FC = () => {
     onSuccess: () => void qc.invalidateQueries(),
   });
 
-  const projects = projectsQuery.data?.projects ?? [];
-  const jobs = jobsQuery.data?.jobs ?? [];
-  const checks = checksQuery.data?.checks ?? [];
+  const jobs = useMemo(
+    () => (allHidden ? [] : (jobsQuery.data?.jobs ?? []).filter((j) => !hiddenSet.has(j.project))),
+    [allHidden, jobsQuery.data, hiddenSet],
+  );
+  const checks = useMemo(
+    () => (allHidden ? [] : (checksQuery.data?.checks ?? []).filter((c) => !hiddenSet.has(c.project))),
+    [allHidden, checksQuery.data, hiddenSet],
+  );
+  const stats = useMemo(() => {
+    if (allHidden || !statsQuery.data) return undefined;
+    return {
+      ...statsQuery.data,
+      by_project: statsQuery.data.by_project.filter((p) => !hiddenSet.has(p.slug)),
+    };
+  }, [allHidden, statsQuery.data, hiddenSet]);
 
   return (
     <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <Header
-        projects={projects}
+        allProjects={projects}
+        visibleProjects={visibleProjects}
+        hiddenProjects={activeExcluded}
+        onToggleHideProject={toggleHideProject}
+        onShowAllProjects={showAllProjects}
         selectedProject={selectedProject}
         onSelectProject={setSelectedProject}
         activeTab={activeTab}
@@ -76,9 +163,30 @@ export const App: React.FC = () => {
       />
 
       <main className="mx-auto max-w-[1440px] px-4 py-5">
-        {activeTab === 'board' && <BoardView jobs={jobs} onSelectJob={setSelectedJob} />}
-        {activeTab === 'checks' && <ChecksView checks={checks} />}
-        {activeTab === 'analytics' && <AnalyticsView stats={statsQuery.data} />}
+        {allHidden ? (
+          <div className="mx-auto mt-10 max-w-md rounded-xl border border-zinc-200 bg-white p-8 text-center shadow-2xs dark:border-zinc-800 dark:bg-zinc-900/50">
+            <div className="mx-auto mb-3 inline-flex h-10 w-10 items-center justify-center rounded-full bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+              <Eye className="h-5 w-5" />
+            </div>
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">All projects are hidden</h2>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+              All registered projects are currently hidden in this browser.
+            </p>
+            <button
+              type="button"
+              onClick={showAllProjects}
+              className="mt-4 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-indigo-500"
+            >
+              Show all projects
+            </button>
+          </div>
+        ) : (
+          <>
+            {activeTab === 'board' && <BoardView jobs={jobs} onSelectJob={setSelectedJob} />}
+            {activeTab === 'checks' && <ChecksView checks={checks} />}
+            {activeTab === 'analytics' && <AnalyticsView stats={stats} />}
+          </>
+        )}
       </main>
 
       <JobDrawer job={selectedJob} onClose={() => setSelectedJob(null)} />

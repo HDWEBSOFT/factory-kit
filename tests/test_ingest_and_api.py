@@ -147,3 +147,108 @@ def test_guard_noops_outside_factory_and_blocks_inside(tmp_path: Path) -> None:
         }
     )
     assert code_ro == 2
+
+
+def test_api_exclude_projects_filters_jobs_checks_and_stats(tmp_path: Path, monkeypatch) -> None:
+    home_dir = tmp_path / "fk-home"
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(home_dir))
+
+    repo_a = tmp_path / "repo-a"
+    _seed_repo(
+        repo_a,
+        "alpha",
+        jobs=[
+            {
+                "id": "001-alpha-task",
+                "title": "Alpha task",
+                "stage": "pr-open",
+                "round": 1,
+                "decision": "APPROVE",
+                "checks": [
+                    {"ac": "AC1", "text": "Alpha open check", "how": "check alpha", "status": "open"},
+                ],
+                "reviews": {"principal": "PASS"},
+            }
+        ],
+        events=[
+            {
+                "ts": "2026-12-17T01:00:00Z",
+                "project": "alpha",
+                "job_id": "001-alpha-task",
+                "event": "risk_gate.decided",
+                "data": {"decision": "ESCALATE", "triggers": ["Alpha trigger: detail"]},
+            }
+        ],
+    )
+
+    repo_b = tmp_path / "repo-b"
+    _seed_repo(
+        repo_b,
+        "beta",
+        jobs=[
+            {
+                "id": "001-beta-task",
+                "title": "Beta secret task",
+                "stage": "merged",
+                "round": 1,
+                "decision": "ESCALATE",
+                "checks": [
+                    {"ac": "AC1", "text": "Beta open check 1", "how": "check beta", "status": "open"},
+                    {"ac": "AC2", "text": "Beta open check 2", "how": "check beta 2", "status": "open"},
+                ],
+                "reviews": {"principal": "PASS"},
+            }
+        ],
+        events=[
+            {
+                "ts": "2026-12-17T02:00:00Z",
+                "project": "beta",
+                "job_id": "001-beta-task",
+                "event": "risk_gate.decided",
+                "data": {"decision": "ESCALATE", "triggers": ["Beta secret trigger: secret.py"]},
+            }
+        ],
+    )
+
+    register_project_in_config(
+        {
+            "slug": "alpha",
+            "name": "Alpha",
+            "root_path": str(repo_a),
+            "stack": "generic",
+            "forge": "manual",
+            "base_branch": "origin/main",
+        }
+    )
+    register_project_in_config(
+        {
+            "slug": "beta",
+            "name": "Beta",
+            "root_path": str(repo_b),
+            "stack": "generic",
+            "forge": "manual",
+            "base_branch": "origin/main",
+        }
+    )
+
+    app = create_app(watch=False)
+    with TestClient(app) as client:
+        jobs_resp = client.get("/api/jobs?exclude=beta").json()
+        assert jobs_resp["total"] == 1
+        assert [j["project"] for j in jobs_resp["jobs"]] == ["alpha"]
+
+        checks_resp = client.get("/api/checks?exclude=beta").json()
+        assert len(checks_resp["checks"]) == 1
+        assert checks_resp["checks"][0]["project"] == "alpha"
+
+        stats_excluded = client.get("/api/stats?exclude=beta").json()
+        assert stats_excluded["total_jobs"] == 1
+        assert stats_excluded["open_checks"] == 1
+        assert [p["slug"] for p in stats_excluded["by_project"]] == ["alpha"]
+        assert stats_excluded["escalation_triggers"] == [{"trigger": "Alpha trigger", "count": 1}]
+
+        stats_alpha = client.get("/api/stats?project=alpha").json()
+        assert stats_alpha["total_jobs"] == 1
+        assert stats_alpha["open_checks"] == 1
+        assert [p["slug"] for p in stats_alpha["by_project"]] == ["alpha"]
+        assert stats_alpha["escalation_triggers"] == [{"trigger": "Alpha trigger", "count": 1}]

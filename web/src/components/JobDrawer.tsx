@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X, ExternalLink, Check, AlertTriangle } from 'lucide-react';
 import { api, formatDuration } from '../api/client';
@@ -12,12 +12,52 @@ interface JobDrawerProps {
 
 type DrawerTab = 'overview' | 'spec' | 'build' | 'reviews' | 'verify' | 'checks';
 
+const DRAWER_WIDTH_STORAGE_KEY = 'factory-kit-drawer-width';
+const DEFAULT_DRAWER_WIDTH = 768;
+const MIN_DRAWER_WIDTH = 420;
+
+function getMaxDrawerWidth(): number {
+  if (typeof window === 'undefined') return 1200;
+  return Math.max(MIN_DRAWER_WIDTH, window.innerWidth - 48);
+}
+
+function clampDrawerWidth(width: number): number {
+  return Math.min(getMaxDrawerWidth(), Math.max(MIN_DRAWER_WIDTH, Math.round(width)));
+}
+
+function loadInitialDrawerWidth(): number {
+  try {
+    const raw = localStorage.getItem(DRAWER_WIDTH_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return clampDrawerWidth(parsed);
+      }
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return clampDrawerWidth(DEFAULT_DRAWER_WIDTH);
+}
+
+function saveDrawerWidth(width: number): void {
+  try {
+    localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(width));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
   const qc = useQueryClient();
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [selectedReview, setSelectedReview] = useState<string>('');
   const [selectedLogFile, setSelectedLogFile] = useState<string>('verify.log');
   const [liveLogText, setLiveLogText] = useState<string>('');
+  const [drawerWidth, setDrawerWidth] = useState<number>(loadInitialDrawerWidth);
+  const [isResizing, setIsResizing] = useState<boolean>(false);
+  const justResizedRef = useRef<boolean>(false);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const detailQuery = useQuery({
     queryKey: ['job-detail', job?.project, job?.id],
@@ -103,17 +143,158 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
     return () => es.close();
   }, [job, tab, selectedLogFile]);
 
+  useEffect(() => {
+    const onResize = () => {
+      setDrawerWidth((prev) => clampDrawerWidth(prev));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!job) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [job, onClose]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      resizeCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startWidth = drawerWidth;
+      let latestWidth = startWidth;
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+
+      setIsResizing(true);
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerEnd);
+        window.removeEventListener('pointercancel', onPointerEnd);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setIsResizing(false);
+        resizeCleanupRef.current = null;
+      };
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        latestWidth = clampDrawerWidth(startWidth + (startX - moveEvent.clientX));
+        setDrawerWidth(latestWidth);
+      };
+
+      const onPointerEnd = () => {
+        cleanup();
+        saveDrawerWidth(latestWidth);
+        justResizedRef.current = true;
+        window.setTimeout(() => {
+          justResizedRef.current = false;
+        }, 0);
+      };
+
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerEnd);
+      window.addEventListener('pointercancel', onPointerEnd);
+    },
+    [drawerWidth],
+  );
+
+  const resetDrawerWidth = useCallback(() => {
+    const next = clampDrawerWidth(DEFAULT_DRAWER_WIDTH);
+    setDrawerWidth(next);
+    saveDrawerWidth(next);
+  }, []);
+
+  const handleResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setDrawerWidth((prev) => {
+          const next = clampDrawerWidth(prev + 32);
+          saveDrawerWidth(next);
+          return next;
+        });
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setDrawerWidth((prev) => {
+          const next = clampDrawerWidth(prev - 32);
+          saveDrawerWidth(next);
+          return next;
+        });
+      } else if (e.key === 'Enter' || e.key === '0') {
+        e.preventDefault();
+        resetDrawerWidth();
+      }
+    },
+    [resetDrawerWidth],
+  );
+
   if (!job) return null;
 
   const logFiles = detail?.artifacts.filter((a) => a.endsWith('.log')) ?? ['verify.log'];
   const reviewFiles = detail?.artifacts.filter((a) => a.startsWith('round-') && a.endsWith('.md')) ?? [];
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs dark:bg-black/60" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs dark:bg-black/60"
+      onClick={() => {
+        if (justResizedRef.current) return;
+        onClose();
+      }}
+    >
       <div
-        className="flex h-full w-full max-w-3xl flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+        className="relative flex h-full flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+        style={{ width: `${drawerWidth}px`, maxWidth: '100vw' }}
         onClick={(e) => e.stopPropagation()}
       >
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize task detail drawer"
+          aria-valuemin={MIN_DRAWER_WIDTH}
+          aria-valuemax={getMaxDrawerWidth()}
+          aria-valuenow={drawerWidth}
+          tabIndex={0}
+          title="Drag to resize (double-click to reset)"
+          onPointerDown={handleResizeStart}
+          onDoubleClick={resetDrawerWidth}
+          onKeyDown={handleResizeKeyDown}
+          className="group absolute inset-y-0 -left-1.5 z-10 flex w-3 cursor-col-resize touch-none select-none items-center justify-center focus:outline-none"
+        >
+          <span
+            className={`h-full w-0.5 transition-colors ${
+              isResizing
+                ? 'bg-indigo-500 dark:bg-indigo-400'
+                : 'bg-transparent group-hover:bg-indigo-400/70 group-focus-visible:bg-indigo-500 dark:group-hover:bg-indigo-400/60'
+            }`}
+          />
+          <span
+            className={`pointer-events-none absolute h-10 w-1 rounded-full transition-colors ${
+              isResizing
+                ? 'bg-indigo-500 dark:bg-indigo-400'
+                : 'bg-zinc-300 group-hover:bg-indigo-500 group-focus-visible:bg-indigo-500 dark:bg-zinc-700 dark:group-hover:bg-indigo-400'
+            }`}
+          />
+        </div>
         <div className="flex items-start justify-between border-b border-zinc-200 px-5 py-4 dark:border-zinc-800">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
