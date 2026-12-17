@@ -77,3 +77,4 @@ Run `factory-kit risk-gate <job-id> --worktree <worktree>`.
 - `/factory stats`: run `factory-kit stats`.
 - `/factory approve <job-id>`: append approval date to `JOB/decision.md` and run **Open PR**.
 - `/factory rework <job-id> <note>`: append dated note to `JOB/human-note.md`, run `factory-kit transition <job-id> --stage build --round <next> --decision null --clear-note`, spawn fresh `factory-builder`, and re-run review/gate/PR.
+- `/factory auth-refresh <role>`: run `factory-kit auth-refresh --role <role> --base-url http://localhost:<frontend_port>` to capture Playwright `storageState` into `factory/sessions/` and update `factory/config.json`.

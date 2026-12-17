@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from factory_kit import __version__
 from factory_kit.adapters.forge import sync_project
-from factory_kit.adapters.verify import run_dotnet_verify, run_generic_verify
+from factory_kit.adapters.verify import run_dotnet_verify, run_generic_verify, run_python_ts_verify
 from factory_kit.config import (
     build_repo_config_dict,
     detect_project,
@@ -36,10 +36,15 @@ from factory_kit.ingest import (
 from factory_kit.workflow import (
     resolve_repo_root,
     workflow_add_check,
+    workflow_auth_refresh,
+    workflow_check_evidence_ready,
     workflow_check_known_failures,
     workflow_check_spec_gate,
     workflow_close_round,
     workflow_init_job,
+    workflow_lock_acquire,
+    workflow_lock_record_pids,
+    workflow_lock_release,
     workflow_plan_review,
     workflow_risk_gate,
     workflow_set_review,
@@ -741,6 +746,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
             cmd.append("--no-baseline")
         if args.timeout:
             cmd.extend(["--timeout", str(args.timeout)])
+        if args.components:
+            cmd.extend(["--components", args.components])
+        if args.pytest_workers is not None:
+            cmd.extend(["--pytest-workers", str(args.pytest_workers)])
+        if args.no_xdist:
+            cmd.append("--no-xdist")
+        if args.vitest_workers is not None:
+            cmd.extend(["--vitest-workers", str(args.vitest_workers)])
         proc = subprocess.run(cmd, cwd=str(root))
         from factory_kit.workflow import sync_repo_to_db
 
@@ -754,6 +767,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
             worktree=worktree,
             base_override=args.base,
             no_baseline=bool(args.no_baseline),
+            timeout=int(args.timeout or verify_cfg.get("timeout") or 900),
+            project_slug=detect_project(root)["slug"],
+        )
+        print(json.dumps(out))
+        return 0 if out["status"] == "PASS" else 1
+
+    if verify_cfg.get("kind") == "python-ts":
+        comps_override = [c.strip() for c in args.components.split(",") if c.strip()] if args.components else None
+        p_workers = args.pytest_workers if args.pytest_workers is not None else ("0" if args.no_xdist else None)
+        out = run_python_ts_verify(
+            root=root,
+            job_id=args.job_id,
+            worktree=worktree,
+            base_override=args.base,
+            components_override=comps_override,
+            no_baseline=bool(args.no_baseline),
+            pytest_workers=p_workers,
+            vitest_workers=args.vitest_workers,
             timeout=int(args.timeout or verify_cfg.get("timeout") or 900),
             project_slug=detect_project(root)["slug"],
         )
@@ -775,6 +806,59 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     print(json.dumps({"job_id": args.job_id, **res}))
     return 0 if res["status"] == "PASS" else 1
+
+
+def cmd_check_evidence_ready(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_check_evidence_ready(root)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_lock_acquire(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    rc, out = workflow_lock_acquire(
+        root,
+        job_id=args.job_id,
+        agent=args.agent,
+        owner_pid=args.owner_pid,
+        stale_seconds=int(args.stale_seconds),
+    )
+    print(json.dumps(out))
+    return rc
+
+
+def cmd_lock_record_pids(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    pids = [int(p.strip()) for p in args.pids.split(",") if p.strip()]
+    out = workflow_lock_record_pids(root, job_id=args.job_id, pids=pids)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_lock_release(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    rc, out = workflow_lock_release(
+        root,
+        job_id=args.job_id,
+        kill_servers=bool(args.kill_servers),
+        force=bool(args.force),
+    )
+    print(json.dumps(out))
+    return rc
+
+
+def cmd_auth_refresh(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    rc, out = workflow_auth_refresh(
+        root,
+        role=args.role,
+        base_url=args.base_url,
+        out_path_arg=args.out,
+    )
+    if out:
+        print(json.dumps(out))
+    return rc
 
 
 def cmd_guard(_args: argparse.Namespace) -> int:
@@ -933,6 +1017,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--base")
     p_vf.add_argument("--no-baseline", action="store_true")
     p_vf.add_argument("--timeout", type=int)
+    p_vf.add_argument("--components", help="Comma-separated components override")
+    p_vf.add_argument("--pytest-workers", help="Pass pytest -n workers")
+    p_vf.add_argument("--no-xdist", action="store_true", help="Disable pytest-xdist (-n 0)")
+    p_vf.add_argument("--vitest-workers", help="Pass vitest --maxWorkers")
+
+    p_ce = sub.add_parser("check-evidence-ready", help="Check whether valid Playwright storageState exists")
+    p_ce.add_argument("--project")
+
+    p_la = sub.add_parser("lock-acquire", help="Acquire singleton local app lock")
+    p_la.add_argument("job_id")
+    p_la.add_argument("--agent", required=True)
+    p_la.add_argument("--owner-pid", type=int)
+    p_la.add_argument("--stale-seconds", type=int, default=3600)
+    p_la.add_argument("--project")
+
+    p_lp = sub.add_parser("lock-record-pids", help="Record started app server PIDs in factory/app.lock")
+    p_lp.add_argument("job_id")
+    p_lp.add_argument("--pids", required=True)
+    p_lp.add_argument("--project")
+
+    p_lr = sub.add_parser("lock-release", help="Release singleton local app lock")
+    p_lr.add_argument("job_id")
+    p_lr.add_argument("--kill-servers", action="store_true")
+    p_lr.add_argument("--force", action="store_true")
+    p_lr.add_argument("--project")
+
+    p_ar = sub.add_parser("auth-refresh", help="Refresh Playwright storageState using factory/auth-refresh.mjs")
+    p_ar.add_argument("--role", default="admin")
+    p_ar.add_argument("--base-url", default="http://localhost:5180")
+    p_ar.add_argument("--out")
+    p_ar.add_argument("--project")
 
     sub.add_parser("guard", help="Run Claude Code PreToolUse guardrail hook from stdin")
     return parser
@@ -962,6 +1077,11 @@ DISPATCH = {
     "check-known-failures": cmd_check_known_failures,
     "sync": cmd_sync,
     "verify": cmd_verify,
+    "check-evidence-ready": cmd_check_evidence_ready,
+    "lock-acquire": cmd_lock_acquire,
+    "lock-record-pids": cmd_lock_record_pids,
+    "lock-release": cmd_lock_release,
+    "auth-refresh": cmd_auth_refresh,
     "guard": cmd_guard,
 }
 

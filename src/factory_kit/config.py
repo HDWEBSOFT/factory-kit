@@ -304,7 +304,10 @@ def detect_project(root: Path) -> dict[str, Any]:
 
     excluded_tokens = ("integration", "devseed", "testsupport", "testhost")
     unit_test_projects = [
-        p for p in csprojs if not any(tok in Path(p).stem.lower() for tok in excluded_tokens)
+        p
+        for p in csprojs
+        if "fixtures" not in [part.lower() for part in Path(p).parts]
+        and not any(tok in Path(p).stem.lower() for tok in excluded_tokens)
     ] or csprojs
 
     has_py_fe = (root / "backend" / "pyproject.toml").exists() and (root / "frontend" / "package.json").exists()

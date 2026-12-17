@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -717,6 +719,541 @@ def run_dotnet_verify(
         "known_failures": len(known_matched),
         "pre_existing_unlisted": pre_existing_unlisted,
         "errors": errors,
+        "duration_seconds": elapsed,
+    }
+    store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+    store.emit_event(job_id, "verify.completed", summary)
+    sync_repo_to_db(store.root)
+    return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
+
+
+def _files_identical(p1: Path, p2: Path) -> bool:
+    if not p1.exists() or not p2.exists():
+        return False
+    return p1.read_bytes() == p2.read_bytes()
+
+
+def _detect_py_ts_components(changed_files: list[str], configured: list[str] | None = None) -> list[str]:
+    order = tuple(configured) if configured else ("backend", "frontend")
+    touched = {f.split("/", 1)[0] for f in changed_files if "/" in f}
+    return [c for c in order if c in touched]
+
+
+def _build_pytest_cmd(junit_out: Path, pytest_workers: str | None = None) -> list[str]:
+    cmd = ["uv", "run", "pytest"]
+    if pytest_workers is not None:
+        cmd.extend(["-n", str(pytest_workers)])
+    cmd.extend(["--tb=no", "-q", "-r", "fE", f"--junitxml={junit_out}"])
+    return cmd
+
+
+def _build_vitest_cmd(
+    json_out: Path,
+    vitest_workers: str | None = "4",
+    targets: list[str] | None = None,
+) -> list[str]:
+    cmd = ["npx", "vitest", "run"]
+    if targets:
+        cmd.extend(targets)
+    if vitest_workers is not None and str(vitest_workers).strip():
+        cmd.extend(["--maxWorkers", str(vitest_workers).strip()])
+    cmd.extend(["--reporter=dot", "--reporter=json", f"--outputFile.json={json_out}"])
+    return cmd
+
+
+def _run_py_ts_component_suite(
+    component: str,
+    comp_dir: Path,
+    tmp_dir: Path,
+    pytest_workers: str | None = None,
+    vitest_workers: str | None = "4",
+    timeout: int = 900,
+    log_file: Path | None = None,
+) -> dict[str, Any]:
+    pre_checks: list[dict[str, Any]] = []
+    pre_timeout = min(180, timeout)
+
+    if component == "frontend":
+        for label, cmd in (
+            ("lint", ["npm", "run", "lint"]),
+            ("type-check", ["npm", "run", "type-check"]),
+        ):
+            proc = run_cmd(cmd, comp_dir, timeout=pre_timeout, log_file=log_file)
+            pre_checks.append(
+                {
+                    "name": label,
+                    "command": " ".join(cmd),
+                    "exit_code": proc.returncode,
+                    "timed_out": proc.timed_out,
+                    "output": proc.stdout.strip()[-2000:] if proc.returncode != 0 else "",
+                }
+            )
+        json_out = tmp_dir / "frontend-vitest.json"
+        test_cmd = _build_vitest_cmd(json_out, vitest_workers=vitest_workers)
+        proc = run_cmd(test_cmd, comp_dir, timeout=timeout, log_file=log_file)
+        if json_out.exists() and not proc.timed_out:
+            parsed = parse_vitest_json(json_out, comp_dir)
+        else:
+            parsed = {
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "failed_ids": [],
+                "collection_or_runtime_error": proc.returncode != 0 or proc.timed_out,
+            }
+        return {
+            "component": component,
+            "pre_checks": pre_checks,
+            "test_command": " ".join(a for a in test_cmd if not a.startswith("--outputFile")),
+            "test_exit_code": proc.returncode,
+            "timed_out": proc.timed_out,
+            **parsed,
+            "raw_tail": proc.stdout.strip()[-2000:] if (parsed["collection_or_runtime_error"] or proc.timed_out) else "",
+        }
+
+    for label, cmd in (
+        ("ruff-check", ["uv", "run", "ruff", "check", "."]),
+        ("ruff-format", ["uv", "run", "ruff", "format", "--check", "."]),
+    ):
+        proc = run_cmd(cmd, comp_dir, timeout=pre_timeout, log_file=log_file)
+        pre_checks.append(
+            {
+                "name": label,
+                "command": " ".join(cmd),
+                "exit_code": proc.returncode,
+                "timed_out": proc.timed_out,
+                "output": proc.stdout.strip()[-2000:] if proc.returncode != 0 else "",
+            }
+        )
+
+    junit_out = tmp_dir / f"{component}-junit.xml"
+    pytest_cmd = _build_pytest_cmd(junit_out, pytest_workers=pytest_workers)
+    proc = run_cmd(pytest_cmd, comp_dir, timeout=timeout, log_file=log_file)
+    parsed = parse_pytest_results(proc.stdout, proc.stderr, junit_out, proc.returncode)
+    if proc.timed_out:
+        parsed["collection_or_runtime_error"] = True
+    return {
+        "component": component,
+        "pre_checks": pre_checks,
+        "test_command": " ".join(pytest_cmd[:-1]),
+        "test_exit_code": proc.returncode,
+        "timed_out": proc.timed_out,
+        **parsed,
+        "raw_tail": proc.stdout.strip()[-2000:] if (parsed["collection_or_runtime_error"] or proc.timed_out) else "",
+    }
+
+
+def _baseline_recheck_py_ts(
+    component: str,
+    baseline_root: Path,
+    worktree_root: Path,
+    new_ids: list[str],
+    tmp_dir: Path,
+    vitest_workers: str | None = "4",
+    timeout: int = 900,
+    log_file: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    base_comp = baseline_root / component
+    wt_comp = worktree_root / component
+    if not base_comp.exists():
+        return [], list(new_ids)
+
+    if component == "frontend":
+        wt_nm = wt_comp / "node_modules"
+        base_nm = base_comp / "node_modules"
+        if wt_nm.exists() and not base_nm.exists() and _files_identical(wt_comp / "package-lock.json", base_comp / "package-lock.json"):
+            os.symlink(wt_nm, base_nm)
+        elif not base_nm.exists():
+            run_cmd(["npm", "ci"], base_comp, timeout=timeout, log_file=log_file)
+
+        target_files = sorted({tid.split(" > ", 1)[0] for tid in new_ids})
+        existing_targets = [f for f in target_files if (base_comp / f).exists()]
+        if not existing_targets:
+            return [], list(new_ids)
+        json_out = tmp_dir / "baseline-vitest.json"
+        run_cmd(
+            _build_vitest_cmd(json_out, vitest_workers=vitest_workers, targets=existing_targets),
+            base_comp,
+            timeout=timeout,
+            log_file=log_file,
+        )
+        if not json_out.exists():
+            return [], list(new_ids)
+        base_failed = set(parse_vitest_json(json_out, base_comp)["failed_ids"])
+        pre_existing = [tid for tid in new_ids if tid in base_failed]
+        regressions = [tid for tid in new_ids if tid not in base_failed]
+        return pre_existing, regressions
+
+    wt_venv = wt_comp / ".venv"
+    base_venv = base_comp / ".venv"
+    if wt_venv.exists() and not base_venv.exists() and _files_identical(wt_comp / "uv.lock", base_comp / "uv.lock"):
+        os.symlink(wt_venv, base_venv)
+    elif not base_venv.exists():
+        run_cmd(["uv", "sync"], base_comp, timeout=timeout, log_file=log_file)
+
+    existing_nodes = [nid for nid in new_ids if (base_comp / nid.split("::", 1)[0]).exists()]
+    if not existing_nodes:
+        return [], list(new_ids)
+    junit_out = tmp_dir / f"baseline-{component}-junit.xml"
+    proc = run_cmd(
+        ["uv", "run", "pytest", *existing_nodes, "--tb=no", "-q", "-r", "fE", f"--junitxml={junit_out}"],
+        base_comp,
+        timeout=timeout,
+        log_file=log_file,
+    )
+    base_failed = set(parse_pytest_results(proc.stdout, proc.stderr, junit_out, proc.returncode)["failed_ids"])
+    pre_existing = [nid for nid in new_ids if nid in base_failed]
+    regressions = [nid for nid in new_ids if nid not in base_failed]
+    return pre_existing, regressions
+
+
+def _render_python_ts_verify_md(
+    verdict: str,
+    head_sha: str,
+    base: str,
+    elapsed: int,
+    results: list[dict[str, Any]],
+    all_regressions: list[str],
+    all_pre_existing: list[str],
+    all_known: list[str],
+    pre_check_failures: list[str],
+    verify_log: Path,
+    in_progress_note: str | None = None,
+) -> str:
+    lines = [
+        f"VERDICT: {verdict}",
+        "",
+        f"Commit `{head_sha}` against `{base}` ({elapsed}s). Live log: `{verify_log}`.",
+    ]
+    if in_progress_note:
+        lines.extend(["", in_progress_note])
+    if results:
+        lines.extend(["", "## Components"])
+    for r in results:
+        lines.append(f"### {r['component']}")
+        for pc in r["pre_checks"]:
+            if pc.get("timed_out"):
+                st = "FAIL (TIMEOUT)"
+            elif pc["exit_code"] == 0:
+                st = "PASS"
+            else:
+                st = f"FAIL (exit {pc['exit_code']})"
+            lines.append(f"- `{pc['command']}` → {st}")
+            if pc["output"]:
+                lines.append("```\n" + pc["output"] + "\n```")
+        t_suffix = " [TIMEOUT]" if r.get("timed_out") else ""
+        detail = (
+            f" (known: {len(r['known'])}, baseline-unlisted: {len(r['pre_existing_unlisted'])}, regressions: {len(r['regressions'])})"
+            if r["failed_ids"]
+            else ""
+        )
+        lines.append(
+            f"- `{r['test_command']}` → {r['passed']} passed / {r['failed']} failed / {r['skipped']} skipped{detail}{t_suffix}"
+        )
+        if r["raw_tail"]:
+            lines.append("```\n" + r["raw_tail"] + "\n```")
+
+    if pre_check_failures:
+        lines.extend(["", "## Check / runner errors"])
+        lines.extend(f"- {err}" for err in pre_check_failures)
+    if all_regressions:
+        lines.extend(["", "## Regressions (MUST FIX)"])
+        lines.extend(f"- `{reg}`" for reg in all_regressions)
+    if all_pre_existing:
+        lines.extend(["", "## Pre-existing failures (also failed on base, unlisted in known-failures.txt)"])
+        lines.extend(f"- `{p}`" for p in all_pre_existing)
+    if all_known:
+        lines.extend(["", f"## Known failures matched ({len(all_known)})"])
+        lines.extend(f"- `{k}`" for k in all_known)
+
+    if any(r.get("timed_out") or any(pc.get("timed_out") for pc in r["pre_checks"]) for r in results) and verify_log.exists():
+        tail_lines = verify_log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+        lines.extend(["", "## Last 40 lines of verify.log", "```", *tail_lines, "```"])
+
+    return "\n".join(lines) + "\n"
+
+
+def run_python_ts_verify(
+    root: Path,
+    job_id: str,
+    worktree: Path,
+    base_override: str | None = None,
+    components_override: list[str] | None = None,
+    no_baseline: bool = False,
+    pytest_workers: str | None = None,
+    vitest_workers: str | None = None,
+    timeout: int = 900,
+    project_slug: str | None = None,
+) -> dict[str, Any]:
+    from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
+
+    store = RepoBoardStore(root, project_slug=project_slug or root.name)
+    store.get_job(job_id)
+    policy = load_repo_policy(store.root, stack_hint="python-ts")
+    verify_cfg = policy.get("verify") or {}
+    base = base_override or policy["base_branch"]
+    configured_components = [str(c).strip() for c in (verify_cfg.get("components") or []) if str(c).strip()] or None
+    eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "4")
+    wt = worktree.expanduser().resolve()
+    kf_path = store.factory_dir / "known-failures.txt"
+
+    started = time.monotonic()
+    head_sha = git_output(wt, ["rev-parse", "HEAD"])
+    if components_override:
+        components = [c.strip() for c in components_override if c.strip()]
+    else:
+        changed = git_diff_files(wt, f"{base}...HEAD")
+        components = _detect_py_ts_components(changed, configured=configured_components)
+
+    job_dir = store.factory_dir / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    verify_path = job_dir / "verify.md"
+    verify_log = job_dir / "verify.log"
+
+    if not components:
+        elapsed = int(time.monotonic() - started)
+        atomic_write_text(
+            verify_path,
+            f"VERDICT: PASS\n\nVerified commit `{head_sha}` in {elapsed}s.\n\nNo testable component directories touched (docs/config only).\n",
+        )
+        summary = {
+            "status": "PASS",
+            "head_sha": head_sha,
+            "regressions": [],
+            "known_failures": 0,
+            "pre_existing_unlisted": [],
+            "pre_check_failures": [],
+            "duration_seconds": elapsed,
+        }
+        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+        store.emit_event(job_id, "verify.completed", summary)
+        sync_repo_to_db(store.root)
+        return {"job_id": job_id, **summary, "verify_file": str(verify_path)}
+
+    runnable = [c for c in components if (wt / c).exists()]
+    comp_logs = (
+        {c: job_dir / f"verify-{c}.log" for c in runnable}
+        if len(runnable) > 1
+        else {c: verify_log for c in runnable}
+    )
+
+    if len(runnable) > 1:
+        live_logs_desc = ", ".join(f"{c}: `{comp_logs[c].name}`" for c in runnable)
+        initial_note = (
+            f"Started at {utc_now_iso()} (pid {os.getpid()}). "
+            f"Running in parallel: {', '.join(runnable)} (live logs: {live_logs_desc})."
+        )
+    else:
+        initial_note = f"Started at {utc_now_iso()} (pid {os.getpid()}). Running: {', '.join(runnable or components)}."
+
+    atomic_write_text(
+        verify_log,
+        f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} components={','.join(components)}\n",
+    )
+    atomic_write_text(
+        verify_path,
+        _render_python_ts_verify_md(
+            verdict="RUNNING",
+            head_sha=head_sha,
+            base=base,
+            elapsed=0,
+            results=[],
+            all_regressions=[],
+            all_pre_existing=[],
+            all_known=[],
+            pre_check_failures=[],
+            verify_log=verify_log,
+            in_progress_note=initial_note,
+        ),
+    )
+
+    results: list[dict[str, Any]] = []
+    all_known: list[str] = []
+    all_pre_existing: list[str] = []
+    all_regressions: list[str] = []
+    pre_check_failures: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        pending_baseline: list[tuple[str, list[str]]] = []
+        results_by_comp: dict[str, dict[str, Any]] = {}
+        remaining = list(runnable)
+        lock = threading.Lock()
+
+        def record_component_result(comp: str, res: dict[str, Any]) -> None:
+            known_entries = load_known_entries(kf_path, comp)
+            with lock:
+                for pc in res["pre_checks"]:
+                    if pc.get("timed_out"):
+                        pre_check_failures.append(f"{comp} {pc['name']} timed out")
+                    elif pc["exit_code"] != 0:
+                        pre_check_failures.append(f"{comp} {pc['name']} (exit {pc['exit_code']})")
+                if res.get("timed_out"):
+                    pre_check_failures.append(f"{comp} test suite timed out after {timeout}s")
+                elif res["collection_or_runtime_error"]:
+                    pre_check_failures.append(f"{comp} test runner exited {res['test_exit_code']} with no parsed failures")
+
+                comp_known = [fid for fid in res["failed_ids"] if fid in known_entries]
+                comp_new = [fid for fid in res["failed_ids"] if fid not in known_entries]
+                res["known"] = comp_known
+                res["new"] = comp_new
+                res["pre_existing_unlisted"] = []
+                res["regressions"] = []
+                all_known.extend(f"{comp}: {k}" for k in comp_known)
+                results_by_comp[comp] = res
+                if comp in remaining:
+                    remaining.remove(comp)
+
+                if comp_new:
+                    if no_baseline:
+                        res["regressions"] = comp_new
+                        all_regressions.extend(f"{comp}: {r}" for r in comp_new)
+                    else:
+                        pending_baseline.append((comp, comp_new))
+
+                done_list = [c for c in runnable if c in results_by_comp]
+                ordered_results = [results_by_comp[c] for c in done_list]
+                if len(runnable) > 1:
+                    with verify_log.open("a", encoding="utf-8", errors="replace") as vfh:
+                        vfh.write(
+                            f"[{utc_now_iso()}] Finished {comp}: {res['passed']} passed / {res['failed']} failed / {res['skipped']} skipped\n"
+                        )
+                if remaining:
+                    if len(runnable) > 1:
+                        rem_desc = ", ".join(f"{c} (`{comp_logs[c].name}`)" for c in remaining)
+                        note = f"Completed {', '.join(done_list)}. Still running: {rem_desc}..."
+                    else:
+                        note = f"Completed {', '.join(done_list)}. Continuing..."
+                else:
+                    note = f"Completed {', '.join(done_list)}. Finalizing..."
+
+                atomic_write_text(
+                    verify_path,
+                    _render_python_ts_verify_md(
+                        verdict="RUNNING",
+                        head_sha=head_sha,
+                        base=base,
+                        elapsed=int(time.monotonic() - started),
+                        results=ordered_results,
+                        all_regressions=all_regressions,
+                        all_pre_existing=all_pre_existing,
+                        all_known=all_known,
+                        pre_check_failures=pre_check_failures,
+                        verify_log=verify_log,
+                        in_progress_note=note,
+                    ),
+                )
+
+        if len(runnable) <= 1:
+            for comp in runnable:
+                res = _run_py_ts_component_suite(
+                    comp,
+                    wt / comp,
+                    tmp_dir,
+                    pytest_workers=pytest_workers,
+                    vitest_workers=eff_vitest_workers,
+                    timeout=timeout,
+                    log_file=comp_logs[comp],
+                )
+                record_component_result(comp, res)
+        else:
+            for comp in runnable:
+                atomic_write_text(
+                    comp_logs[comp],
+                    f"verify ({comp}) started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha}\n",
+                )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(runnable)) as executor:
+                future_to_comp = {
+                    executor.submit(
+                        _run_py_ts_component_suite,
+                        comp,
+                        wt / comp,
+                        tmp_dir,
+                        pytest_workers=pytest_workers,
+                        vitest_workers=eff_vitest_workers,
+                        timeout=timeout,
+                        log_file=comp_logs[comp],
+                    ): comp
+                    for comp in runnable
+                }
+                for fut in concurrent.futures.as_completed(future_to_comp):
+                    comp = future_to_comp[fut]
+                    record_component_result(comp, fut.result())
+
+            with verify_log.open("a", encoding="utf-8", errors="replace") as vfh:
+                for comp in runnable:
+                    clog = comp_logs[comp]
+                    if clog.exists():
+                        vfh.write(f"\n=== [COMPONENT LOG: {comp}] ({clog.name}) ===\n")
+                        vfh.write(clog.read_text(encoding="utf-8", errors="replace"))
+
+        results = [results_by_comp[c] for c in runnable if c in results_by_comp]
+
+        if pending_baseline:
+            baseline_wt = store.root / ".worktrees" / f".verify-baseline-{job_id}"
+            try:
+                if baseline_wt.exists():
+                    subprocess.run(
+                        ["git", "-C", str(store.root), "worktree", "remove", "--force", str(baseline_wt)],
+                        capture_output=True,
+                        text=True,
+                    )
+                subprocess.run(
+                    ["git", "-C", str(store.root), "worktree", "add", "--detach", str(baseline_wt), base],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                for comp, comp_new in pending_baseline:
+                    pre_ex, regs = _baseline_recheck_py_ts(
+                        comp,
+                        baseline_wt,
+                        wt,
+                        comp_new,
+                        tmp_dir,
+                        vitest_workers=eff_vitest_workers,
+                        timeout=timeout,
+                        log_file=verify_log,
+                    )
+                    target_res = next(r for r in results if r["component"] == comp)
+                    target_res["pre_existing_unlisted"] = pre_ex
+                    target_res["regressions"] = regs
+                    all_pre_existing.extend(f"{comp}: {p}" for p in pre_ex)
+                    all_regressions.extend(f"{comp}: {r}" for r in regs)
+            finally:
+                if baseline_wt.exists():
+                    subprocess.run(
+                        ["git", "-C", str(store.root), "worktree", "remove", "--force", str(baseline_wt)],
+                        capture_output=True,
+                        text=True,
+                    )
+
+    elapsed = int(time.monotonic() - started)
+    status = "PASS" if (not pre_check_failures and not all_regressions) else "FAIL"
+
+    atomic_write_text(
+        verify_path,
+        _render_python_ts_verify_md(
+            verdict=status,
+            head_sha=head_sha,
+            base=base,
+            elapsed=elapsed,
+            results=results,
+            all_regressions=all_regressions,
+            all_pre_existing=all_pre_existing,
+            all_known=all_known,
+            pre_check_failures=pre_check_failures,
+            verify_log=verify_log,
+        ),
+    )
+
+    summary = {
+        "status": status,
+        "head_sha": head_sha,
+        "regressions": all_regressions,
+        "known_failures": len(all_known),
+        "pre_existing_unlisted": all_pre_existing,
+        "pre_check_failures": pre_check_failures,
         "duration_seconds": elapsed,
     }
     store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})

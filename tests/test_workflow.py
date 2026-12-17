@@ -9,10 +9,14 @@ from pathlib import Path
 from factory_kit import cli
 from factory_kit.workflow import (
     workflow_add_check,
+    workflow_check_evidence_ready,
     workflow_check_known_failures,
     workflow_check_spec_gate,
     workflow_close_round,
     workflow_init_job,
+    workflow_lock_acquire,
+    workflow_lock_record_pids,
+    workflow_lock_release,
     workflow_plan_review,
     workflow_risk_gate,
     workflow_set_review,
@@ -165,3 +169,48 @@ def test_checks_known_failures_and_cli_transition_warning(tmp_path: Path, monkey
 
     assert cli.main(["--root", str(tmp_path), "check-spec-gate", j1]) == 0
     capsys.readouterr()
+
+
+def test_evidence_readiness_and_app_locks(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / "fk-home"))
+    _init_dotnet_repo(tmp_path)
+
+    j1 = workflow_init_job(tmp_path, slug="ui-job", title="UI job", ui=True)["id"]
+    j2 = workflow_init_job(tmp_path, slug="other-job", title="Other job")["id"]
+
+    # Empty / missing storageState -> ready=False
+    ev_empty = workflow_check_evidence_ready(tmp_path)
+    assert ev_empty["ready"] is False
+
+    # Valid storageState -> ready=True
+    session_file = tmp_path / "factory" / "sessions" / "admin.storage.json"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text(json.dumps({"cookies": [{"name": "sid", "value": "1"}], "origins": []}), encoding="utf-8")
+    cfg = json.loads((tmp_path / "factory" / "config.json").read_text(encoding="utf-8"))
+    cfg["evidence"] = {"storageState": {"admin": "factory/sessions/admin.storage.json"}}
+    (tmp_path / "factory" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    ev_ok = workflow_check_evidence_ready(tmp_path)
+    assert ev_ok["ready"] is True
+    assert ev_ok["valid_roles"] == ["admin"]
+
+    # App lock acquire, conflict, record pids, release
+    import os
+
+    rc1, res1 = workflow_lock_acquire(tmp_path, j1, agent="factory-builder", owner_pid=os.getpid())
+    assert rc1 == 0
+    assert res1["locked"] is True
+
+    rc_conflict, res_conflict = workflow_lock_acquire(tmp_path, j2, agent="factory-e2e", owner_pid=os.getpid())
+    assert rc_conflict == 2
+    assert res_conflict["locked"] is False
+
+    rec = workflow_lock_record_pids(tmp_path, j1, [11111, 22222])
+    assert rec["server_pids"] == [11111, 22222]
+
+    rc_rel_fail, _ = workflow_lock_release(tmp_path, j2)
+    assert rc_rel_fail == 2
+
+    rc_rel, res_rel = workflow_lock_release(tmp_path, j1)
+    assert rc_rel == 0
+    assert res_rel["released"] is True
+    assert not (tmp_path / "factory" / "app.lock").exists()

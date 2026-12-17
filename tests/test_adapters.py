@@ -9,7 +9,14 @@ import time
 from pathlib import Path
 
 from factory_kit.adapters.forge import apply_pr_sync_state
-from factory_kit.adapters.verify import parse_pytest_results, parse_trx_results, parse_vitest_json, run_cmd
+from factory_kit.adapters.verify import (
+    _build_vitest_cmd,
+    _detect_py_ts_components,
+    parse_pytest_results,
+    parse_trx_results,
+    parse_vitest_json,
+    run_cmd,
+)
 from factory_kit.ingest import RepoBoardStore
 
 
@@ -106,3 +113,23 @@ def test_apply_pr_sync_state_preserves_prev_stage_and_pr_url(tmp_path: Path) -> 
     ev = json.loads((tmp_path / "factory" / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert ev["data"]["from"] == "needs-human"
     assert ev["data"]["to"] == "merged"
+
+
+def test_python_ts_component_detection_and_vitest_cmd(tmp_path: Path) -> None:
+    comps = _detect_py_ts_components(
+        ["frontend/src/App.tsx", "backend/app/main.py", "reviews-service/app.py", "README.md"],
+        configured=["backend", "frontend", "media-service", "reviews-service"],
+    )
+    assert comps == ["backend", "frontend", "reviews-service"]
+
+    vcmd = _build_vitest_cmd(tmp_path / "vitest.json", vitest_workers="4")
+    assert vcmd == [
+        "npx",
+        "vitest",
+        "run",
+        "--maxWorkers",
+        "4",
+        "--reporter=dot",
+        "--reporter=json",
+        f"--outputFile.json={tmp_path / 'vitest.json'}",
+    ]

@@ -114,6 +114,7 @@ def test_detect_dotnet_slnx_multi_test_and_hybrid_frontend(tmp_path: Path) -> No
     for proj in (
         "tests/HybridApp.UnitTests/HybridApp.UnitTests.csproj",
         "tests/HybridApp.ArchitectureTests/HybridApp.ArchitectureTests.csproj",
+        "tests/HybridApp.ArchitectureTests/Fixtures/BrokenSample/HybridApp.Domain.csproj",
         "tests/HybridApp.IntegrationTests/HybridApp.IntegrationTests.csproj",
         "tests/HybridApp.TestSupport/HybridApp.TestSupport.csproj",
     ):
