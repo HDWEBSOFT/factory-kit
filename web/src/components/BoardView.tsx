@@ -85,7 +85,7 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob }) => {
               In Flight ({activeJobs.length})
             </h2>
           </div>
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
             {activeJobs.map((job) => (
               <button
                 key={`${job.project}:${job.id}`}

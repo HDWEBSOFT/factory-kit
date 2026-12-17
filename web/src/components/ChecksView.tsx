@@ -46,7 +46,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({ checks }) => {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="grid items-start gap-4 xl:grid-cols-2">
       {Array.from(grouped.entries()).map(([groupKey, items]) => {
         const first = items[0];
         return (
