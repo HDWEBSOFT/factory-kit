@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from factory_kit import __version__
 from factory_kit.adapters.forge import sync_project
-from factory_kit.adapters.verify import run_generic_verify
+from factory_kit.adapters.verify import run_dotnet_verify, run_generic_verify
 from factory_kit.config import (
     build_repo_config_dict,
     detect_project,
@@ -31,10 +31,31 @@ from factory_kit.guard import run_guard_stdin
 from factory_kit.ingest import (
     ingest_all,
     ingest_project,
-    mutate_repo_check,
     sync_projects_from_config,
-    verify_all_repo_checks,
 )
+from factory_kit.workflow import (
+    resolve_repo_root,
+    workflow_add_check,
+    workflow_check_known_failures,
+    workflow_check_spec_gate,
+    workflow_close_round,
+    workflow_init_job,
+    workflow_plan_review,
+    workflow_risk_gate,
+    workflow_set_review,
+    workflow_transition,
+    workflow_update_check,
+    workflow_verify_all,
+)
+
+
+def parse_bool_flag(raw: str) -> bool:
+    val = raw.strip().lower()
+    if val in ("true", "1", "yes"):
+        return True
+    if val in ("false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected true/false boolean, got '{raw}'")
 
 
 def _templates_root() -> Path:
@@ -81,30 +102,45 @@ def _ensure_git_info_exclude(root: Path, patterns: list[str]) -> bool:
     return True
 
 
-def _resolve_project_from_cwd(session: Any, explicit_slug: str | None) -> Project:
+def _resolve_repo_for_cli(explicit_root: str | None, project_slug: str | None) -> Path:
+    if explicit_root:
+        return Path(explicit_root).expanduser().resolve()
+    if project_slug:
+        engine = create_db_engine()
+        init_db(engine)
+        with session_scope(engine) as session:
+            sync_projects_from_config(session)
+            proj = session.execute(select(Project).where(Project.slug == project_slug)).scalar_one_or_none()
+            if proj is None:
+                raise KeyError(f"Project '{project_slug}' is not registered")
+            return Path(proj.root_path).resolve()
+    return resolve_repo_root(None)
+
+
+def _resolve_project_from_cwd(session: Any, explicit_slug: str | None, explicit_root: str | None = None) -> Project:
     if explicit_slug:
         proj = session.execute(select(Project).where(Project.slug == explicit_slug)).scalar_one_or_none()
         if proj is None:
             raise KeyError(f"Project '{explicit_slug}' is not registered")
         return proj
 
-    cwd = Path.cwd().resolve()
+    target_root = Path(explicit_root).expanduser().resolve() if explicit_root else Path.cwd().resolve()
     projects = session.execute(select(Project)).scalars().all()
     best: Project | None = None
     best_len = -1
     for p in projects:
         proot = Path(p.root_path).resolve()
-        if cwd == proot or proot in cwd.parents:
+        if target_root == proot or proot in target_root.parents:
             if len(str(proot)) > best_len:
                 best = p
                 best_len = len(str(proot))
     if best is None:
-        raise ValueError("Could not infer project from current working directory; pass --project <slug>")
+        raise ValueError("Could not infer project from current working directory; pass --project <slug> or --root <path>")
     return best
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    root = Path(args.path or ".").expanduser().resolve()
+    root = Path(args.path or args.root or ".").expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"Target path does not exist: {root}")
 
@@ -294,7 +330,11 @@ def _merge_pretooluse_hook(settings: dict[str, Any], hook_cmd: str) -> tuple[dic
         if not isinstance(entry, dict):
             continue
         inner = entry.get("hooks") or []
-        if any(isinstance(h, dict) and "factory-kit guard" in str(h.get("command", "")) for h in inner):
+        if any(
+            isinstance(h, dict)
+            and ("factory-kit guard" in str(h.get("command", "")) or "factory_kit.cli guard" in str(h.get("command", "")))
+            for h in inner
+        ):
             return settings, False
 
     pre_list.append(
@@ -315,7 +355,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     claude_dir = Path(args.claude_dir or (Path.home() / ".claude")).expanduser().resolve()
     tmpl_root = _templates_root()
     dry_run = bool(args.dry_run)
-    hook_cmd = args.hook_command or f"{sys.executable} -m factory_kit.cli guard"
+    fk_bin = shutil.which("factory-kit")
+    default_hook_cmd = f"{fk_bin} guard" if fk_bin else f"{sys.executable} -m factory_kit.cli guard"
+    hook_cmd = args.hook_command or default_hook_cmd
 
     actions: list[dict[str, str]] = []
     agents_src = tmpl_root / "agents"
@@ -358,13 +400,17 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def cmd_doctor(_args: argparse.Namespace) -> int:
     tools: dict[str, str | None] = {}
-    for binary in ("python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
+    for binary in ("factory-kit", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
         tools[binary] = shutil.which(binary)
 
     claude_dir = Path.home() / ".claude"
-    global_agents = sorted(p.name for p in (claude_dir / "agents").glob("factory-*.md")) if (claude_dir / "agents").exists() else []
+    global_agents = (
+        sorted(p.name for p in (claude_dir / "agents").glob("factory-*.md"))
+        if (claude_dir / "agents").exists()
+        else []
+    )
     global_skill = (claude_dir / "skills" / "factory" / "SKILL.md").exists()
 
     engine = create_db_engine()
@@ -537,36 +583,116 @@ def cmd_list_checks(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_init_job(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_init_job(
+        root,
+        slug=args.slug,
+        title=args.title,
+        idea_slug=args.idea_slug,
+        idea_n=args.idea_n,
+        idea_m=args.idea_m,
+        feature_file=args.feature_file,
+        feature=args.feature,
+        ui=bool(args.ui),
+    )
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_transition(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_transition(
+        root,
+        job_id=args.job_id,
+        stage=args.stage,
+        round_num=args.round,
+        decision=args.decision,
+        pr=args.pr,
+        draft_pr=args.draft_pr,
+        note=args.note,
+        clear_note=bool(args.clear_note),
+        skip_gate=args.skip_gate,
+    )
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_set_review(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_set_review(root, args.job_id, args.reviewer, args.verdict)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_close_round(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_close_round(root, args.job_id, head_sha=args.head_sha)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_add_check(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_add_check(root, args.job_id, args.ac, args.text, args.how)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_update_check(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_update_check(root, args.job_id, args.ac, args.status, note=args.note)
+    print(json.dumps(out))
+    return 0
+
+
 def cmd_verify_check(args: argparse.Namespace) -> int:
-    engine = create_db_engine()
-    init_db(engine)
-    with session_scope(engine) as session:
-        sync_projects_from_config(session)
-        proj = _resolve_project_from_cwd(session, args.project)
-        res = mutate_repo_check(session, proj, args.job_id, args.ac, "verified", note=args.note)
-    print(json.dumps(res))
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_update_check(root, args.job_id, args.ac, "verified", note=args.note)
+    print(json.dumps(out))
     return 0
 
 
 def cmd_fail_check(args: argparse.Namespace) -> int:
-    engine = create_db_engine()
-    init_db(engine)
-    with session_scope(engine) as session:
-        sync_projects_from_config(session)
-        proj = _resolve_project_from_cwd(session, args.project)
-        res = mutate_repo_check(session, proj, args.job_id, args.ac, "failed", note=args.note)
-    print(json.dumps(res))
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_update_check(root, args.job_id, args.ac, "failed", note=args.note)
+    print(json.dumps(out))
     return 0
 
 
 def cmd_verify_all(args: argparse.Namespace) -> int:
-    engine = create_db_engine()
-    init_db(engine)
-    with session_scope(engine) as session:
-        sync_projects_from_config(session)
-        proj = _resolve_project_from_cwd(session, args.project)
-        res = verify_all_repo_checks(session, proj, args.job_id, note=args.note)
-    print(json.dumps(res))
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_verify_all(root, args.job_id, note=args.note)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_check_spec_gate(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_check_spec_gate(root, args.job_id)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_plan_review(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_plan_review(root, args.job_id, Path(args.worktree), args.round, base_override=args.base)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_risk_gate(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    out = workflow_risk_gate(root, args.job_id, Path(args.worktree), base_override=args.base)
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_check_known_failures(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    stdin_text = sys.stdin.read() if args.stdin else None
+    out = workflow_check_known_failures(root, tests=args.tests, component=args.component, stdin_text=stdin_text)
+    print(json.dumps(out))
     return 0
 
 
@@ -575,11 +701,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
     init_db(engine)
     with session_scope(engine) as session:
         projects = sync_projects_from_config(session)
-        targets = [p for p in projects if not args.project or p.slug == args.project]
-        if args.project and not targets:
-            raise KeyError(f"Project '{args.project}' not found")
-        if args.mark_merged and len(targets) != 1:
-            targets = [_resolve_project_from_cwd(session, args.project)]
+        if args.root:
+            targets = [_resolve_project_from_cwd(session, args.project, explicit_root=args.root)]
+        elif args.project:
+            targets = [p for p in projects if p.slug == args.project]
+            if not targets:
+                raise KeyError(f"Project '{args.project}' not found")
+        elif args.mark_merged:
+            targets = [_resolve_project_from_cwd(session, None)]
+        else:
+            targets = list(projects)
 
         results = [
             sync_project(
@@ -597,40 +728,53 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     worktree = Path(args.worktree).expanduser().resolve()
-    engine = create_db_engine()
-    init_db(engine)
-    with session_scope(engine) as session:
-        sync_projects_from_config(session)
-        proj = _resolve_project_from_cwd(session, args.project)
-        root = Path(proj.root_path).resolve()
-        local_cli = root / "factory" / "cli.py"
-        if local_cli.exists():
-            cmd = [sys.executable, str(local_cli), "--root", str(root), "verify", args.job_id, "--worktree", str(worktree)]
-            if args.base:
-                cmd.extend(["--base", args.base])
-            if args.timeout:
-                cmd.extend(["--timeout", str(args.timeout)])
-            proc = subprocess.run(cmd, cwd=str(root))
-            ingest_project(session, proj)
-            return proc.returncode
+    root = _resolve_repo_for_cli(args.root, args.project)
+    local_cli = root / "factory" / "cli.py"
+    policy = load_repo_policy(root)
+    verify_cfg = policy.get("verify") or {}
 
-        policy = load_repo_policy(root, stack_hint=proj.stack)
-        verify_cfg = policy.get("verify") or {}
-        commands = list(verify_cfg.get("commands") or [])
-        job_dir = root / "factory" / "jobs" / args.job_id
-        head_proc = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True)
-        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else "HEAD"
-        res = run_generic_verify(
-            worktree,
-            commands,
-            job_dir / "verify.md",
-            job_dir / "verify.log",
-            head_sha=head_sha,
-            base=args.base or proj.base_branch,
-            timeout=int(args.timeout or verify_cfg.get("timeout") or 600),
+    if local_cli.exists():
+        cmd = [sys.executable, str(local_cli), "--root", str(root), "verify", args.job_id, "--worktree", str(worktree)]
+        if args.base:
+            cmd.extend(["--base", args.base])
+        if args.no_baseline:
+            cmd.append("--no-baseline")
+        if args.timeout:
+            cmd.extend(["--timeout", str(args.timeout)])
+        proc = subprocess.run(cmd, cwd=str(root))
+        from factory_kit.workflow import sync_repo_to_db
+
+        sync_repo_to_db(root)
+        return proc.returncode
+
+    if verify_cfg.get("kind") == "dotnet":
+        out = run_dotnet_verify(
+            root=root,
+            job_id=args.job_id,
+            worktree=worktree,
+            base_override=args.base,
+            no_baseline=bool(args.no_baseline),
+            timeout=int(args.timeout or verify_cfg.get("timeout") or 900),
+            project_slug=detect_project(root)["slug"],
         )
-        print(json.dumps({"job_id": args.job_id, **res}))
-        return 0 if res["status"] == "PASS" else 1
+        print(json.dumps(out))
+        return 0 if out["status"] == "PASS" else 1
+
+    commands = list(verify_cfg.get("commands") or [])
+    job_dir = root / "factory" / "jobs" / args.job_id
+    head_proc = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True)
+    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else "HEAD"
+    res = run_generic_verify(
+        worktree,
+        commands,
+        job_dir / "verify.md",
+        job_dir / "verify.log",
+        head_sha=head_sha,
+        base=args.base or policy["base_branch"],
+        timeout=int(args.timeout or verify_cfg.get("timeout") or 600),
+    )
+    print(json.dumps({"job_id": args.job_id, **res}))
+    return 0 if res["status"] == "PASS" else 1
 
 
 def cmd_guard(_args: argparse.Namespace) -> int:
@@ -640,6 +784,7 @@ def cmd_guard(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="factory-kit", description="Shared multi-project factory control plane")
     parser.add_argument("--version", action="version", version=f"factory-kit {__version__}")
+    parser.add_argument("--root", help="Explicit target repository root")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Auto-detect stack/forge and initialize factory/ in a repo")
@@ -687,6 +832,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_lc.add_argument("--status", choices=("open", "all"), default="open")
     p_lc.add_argument("--json", action="store_true")
 
+    p_ij = sub.add_parser("init-job", help="Create a new factory job in board.json")
+    p_ij.add_argument("--project")
+    p_ij.add_argument("--slug", required=True)
+    p_ij.add_argument("--title", required=True)
+    p_ij.add_argument("--idea-slug")
+    p_ij.add_argument("--idea-n", type=int)
+    p_ij.add_argument("--idea-m", type=int)
+    p_ij.add_argument("--feature-file")
+    p_ij.add_argument("--feature")
+    p_ij.add_argument("--ui", action="store_true")
+
+    p_tr = sub.add_parser("transition", help="Transition a job stage and log duration/event")
+    p_tr.add_argument("job_id")
+    p_tr.add_argument("--project")
+    p_tr.add_argument("--stage", required=True)
+    p_tr.add_argument("--round", type=int)
+    p_tr.add_argument("--decision")
+    p_tr.add_argument("--pr")
+    p_tr.add_argument("--draft-pr", type=parse_bool_flag)
+    p_tr.add_argument("--note")
+    p_tr.add_argument("--clear-note", action="store_true")
+    p_tr.add_argument("--skip-gate")
+
+    p_sr = sub.add_parser("set-review", help="Record reviewer verdict on current round")
+    p_sr.add_argument("job_id")
+    p_sr.add_argument("--project")
+    p_sr.add_argument("--reviewer", required=True)
+    p_sr.add_argument("--verdict", required=True)
+
+    p_cr = sub.add_parser("close-round", help="Close current review round into history")
+    p_cr.add_argument("job_id")
+    p_cr.add_argument("--project")
+    p_cr.add_argument("--head-sha")
+
+    p_ac = sub.add_parser("add-check", help="Register a post-build manual check on a job")
+    p_ac.add_argument("job_id")
+    p_ac.add_argument("--project")
+    p_ac.add_argument("--ac", required=True)
+    p_ac.add_argument("--text", required=True)
+    p_ac.add_argument("--how", required=True)
+
+    p_uc = sub.add_parser("update-check", help="Update a manual check status")
+    p_uc.add_argument("job_id")
+    p_uc.add_argument("--project")
+    p_uc.add_argument("--ac", required=True)
+    p_uc.add_argument("--status", required=True)
+    p_uc.add_argument("--note")
+
     p_vc = sub.add_parser("verify-check", help="Mark one open check verified")
     p_vc.add_argument("job_id")
     p_vc.add_argument("ac")
@@ -704,17 +897,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_va.add_argument("--project")
     p_va.add_argument("--note")
 
+    p_sg = sub.add_parser("check-spec-gate", help="Evaluate whether a job auto-advances past spec-review")
+    p_sg.add_argument("job_id")
+    p_sg.add_argument("--project")
+
+    p_pr = sub.add_parser("plan-review", help="Deterministically pick reviewers for round N")
+    p_pr.add_argument("job_id")
+    p_pr.add_argument("--project")
+    p_pr.add_argument("--worktree", required=True)
+    p_pr.add_argument("--round", type=int, required=True)
+    p_pr.add_argument("--base")
+
+    p_rg = sub.add_parser("risk-gate", help="Run deterministic risk gate and write decision.md")
+    p_rg.add_argument("job_id")
+    p_rg.add_argument("--project")
+    p_rg.add_argument("--worktree", required=True)
+    p_rg.add_argument("--base")
+
+    p_kf = sub.add_parser("check-known-failures", help="Match failed test IDs against known-failures.txt")
+    p_kf.add_argument("--project")
+    p_kf.add_argument("--component")
+    p_kf.add_argument("--tests", nargs="*")
+    p_kf.add_argument("--stdin", action="store_true")
+
     p_sy = sub.add_parser("sync", help="Sync PR states across registered repos")
     p_sy.add_argument("--project")
     p_sy.add_argument("--dry-run", action="store_true")
     p_sy.add_argument("--mark-merged")
     p_sy.add_argument("--pr")
 
-    p_vf = sub.add_parser("verify", help="Run full verification for a job")
+    p_vf = sub.add_parser("verify", help="Run full verification suite for a job")
     p_vf.add_argument("job_id")
     p_vf.add_argument("--worktree", required=True)
     p_vf.add_argument("--project")
     p_vf.add_argument("--base")
+    p_vf.add_argument("--no-baseline", action="store_true")
     p_vf.add_argument("--timeout", type=int)
 
     sub.add_parser("guard", help="Run Claude Code PreToolUse guardrail hook from stdin")
@@ -730,9 +947,19 @@ DISPATCH = {
     "serve": cmd_serve,
     "stats": cmd_stats,
     "list-checks": cmd_list_checks,
+    "init-job": cmd_init_job,
+    "transition": cmd_transition,
+    "set-review": cmd_set_review,
+    "close-round": cmd_close_round,
+    "add-check": cmd_add_check,
+    "update-check": cmd_update_check,
     "verify-check": cmd_verify_check,
     "fail-check": cmd_fail_check,
     "verify-all": cmd_verify_all,
+    "check-spec-gate": cmd_check_spec_gate,
+    "plan-review": cmd_plan_review,
+    "risk-gate": cmd_risk_gate,
+    "check-known-failures": cmd_check_known_failures,
     "sync": cmd_sync,
     "verify": cmd_verify,
     "guard": cmd_guard,

@@ -100,6 +100,31 @@ class RepoBoardStore:
     def _write_board_unlocked(self, data: dict[str, Any]) -> None:
         atomic_write_text(self.board_path, json.dumps(data, indent=2) + "\n")
 
+    def next_job_number(self) -> int:
+        with self._locked():
+            board = self._read_board_unlocked()
+            max_num = 0
+            for j in board["jobs"]:
+                raw_id = str(j.get("id", ""))
+                prefix = raw_id.split("-", 1)[0]
+                if prefix.isdigit():
+                    max_num = max(max_num, int(prefix))
+            return max_num + 1
+
+    def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        with self._locked():
+            board = self._read_board_unlocked()
+            if any(j.get("id") == job.get("id") for j in board["jobs"]):
+                raise ValueError(f"Job '{job.get('id')}' already exists")
+            board["jobs"].append(job)
+            self._write_board_unlocked(board)
+        self.emit_event(
+            job["id"],
+            "job.created",
+            {"stage": job.get("stage", "spec"), "idea": job.get("idea")},
+        )
+        return job
+
     def list_jobs(self) -> list[dict[str, Any]]:
         if not self.board_path.exists():
             return []

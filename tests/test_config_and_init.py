@@ -99,7 +99,7 @@ def test_install_dry_run_and_symlinks(tmp_path: Path) -> None:
     assert (claude_dir / "skills" / "factory" / "SKILL.md").is_symlink()
     settings = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
     assert any(
-        "factory_kit.cli guard" in str(h.get("command", ""))
+        "factory-kit guard" in str(h.get("command", "")) or "factory_kit.cli guard" in str(h.get("command", ""))
         for entry in settings["hooks"]["PreToolUse"]
         for h in entry.get("hooks", [])
     )

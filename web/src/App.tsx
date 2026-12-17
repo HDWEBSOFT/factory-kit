@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, useBoardStream } from './api/client';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -8,12 +8,26 @@ import { Header, type TabKey } from './components/Header';
 import { JobDrawer } from './components/JobDrawer';
 import type { JobSummary } from './types';
 
+export type ThemeMode = 'light' | 'dark';
+
 export const App: React.FC = () => {
   const qc = useQueryClient();
   const connected = useBoardStream();
   const [selectedProject, setSelectedProject] = useState<string>('all');
   const [activeTab, setActiveTab] = useState<TabKey>('board');
   const [selectedJob, setSelectedJob] = useState<JobSummary | null>(null);
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    document.documentElement.classList.contains('dark') ? 'dark' : 'light',
+  );
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === 'dark' ? 'light' : 'dark';
+      document.documentElement.classList.toggle('dark', next === 'dark');
+      localStorage.setItem('factory-kit-theme', next);
+      return next;
+    });
+  }, []);
 
   const projectsQuery = useQuery({
     queryKey: ['projects'],
@@ -46,7 +60,7 @@ export const App: React.FC = () => {
   const checks = checksQuery.data?.checks ?? [];
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+    <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <Header
         projects={projects}
         selectedProject={selectedProject}
@@ -57,6 +71,8 @@ export const App: React.FC = () => {
         connected={connected}
         syncing={syncMut.isPending}
         onSyncAll={() => syncMut.mutate()}
+        theme={theme}
+        onToggleTheme={toggleTheme}
       />
 
       <main className="mx-auto max-w-[1440px] px-4 py-5">

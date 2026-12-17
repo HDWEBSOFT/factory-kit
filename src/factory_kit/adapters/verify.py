@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from factory_kit.config import utc_now_iso
-from factory_kit.ingest import atomic_write_text
+from factory_kit.config import load_repo_policy, utc_now_iso
+from factory_kit.ingest import RepoBoardStore, atomic_write_text
 
 
 @dataclass
@@ -331,3 +331,290 @@ def run_generic_verify(
         out_lines.extend(["", "## Errors", *(f"- {e}" for e in errors)])
     atomic_write_text(verify_md, "\n".join(out_lines) + "\n")
     return {"status": status, "head_sha": head_sha, "errors": errors, "duration_seconds": elapsed}
+
+
+def _render_dotnet_verify_md(
+    verdict: str,
+    head_sha: str,
+    base: str,
+    elapsed: int,
+    build_res: dict[str, Any] | None,
+    test_res: dict[str, Any] | None,
+    regressions: list[str],
+    pre_existing_unlisted: list[str],
+    known_matched: list[str],
+    errors: list[str],
+    verify_log: Path,
+    in_progress_note: str | None = None,
+) -> str:
+    lines = [
+        f"VERDICT: {verdict}",
+        "",
+        f"Commit `{head_sha}` against `{base}` ({elapsed}s). Live log: `{verify_log}`.",
+    ]
+    if in_progress_note:
+        lines.extend(["", in_progress_note])
+    if build_res or test_res:
+        lines.extend(["", "## Checks"])
+    if build_res:
+        b_st = (
+            "FAIL (TIMEOUT)"
+            if build_res.get("timed_out")
+            else ("PASS" if build_res["exit_code"] == 0 else f"FAIL (exit {build_res['exit_code']})")
+        )
+        lines.append(f"- `{build_res['command']}` → {b_st}")
+        if build_res.get("output"):
+            lines.append("```\n" + build_res["output"] + "\n```")
+    if test_res:
+        t_suf = " [TIMEOUT]" if test_res.get("timed_out") else ""
+        detail = (
+            f" (known: {len(known_matched)}, baseline-unlisted: {len(pre_existing_unlisted)}, regressions: {len(regressions)})"
+            if test_res.get("failed_ids")
+            else ""
+        )
+        lines.append(
+            f"- `{test_res['command']}` → {test_res['passed']} passed / {test_res['failed']} failed / {test_res['skipped']} skipped{detail}{t_suf}"
+        )
+        if test_res.get("raw_tail"):
+            lines.append("```\n" + test_res["raw_tail"] + "\n```")
+
+    if errors:
+        lines.extend(["", "## Build / runner errors"])
+        lines.extend(f"- {e}" for e in errors)
+    if regressions:
+        lines.extend(["", "## Regressions (MUST FIX)"])
+        lines.extend(f"- `{r}`" for r in regressions)
+    if pre_existing_unlisted:
+        lines.extend(["", "## Pre-existing failures (also failed on base, unlisted in known-failures.txt)"])
+        lines.extend(f"- `{p}`" for p in pre_existing_unlisted)
+    if known_matched:
+        lines.extend(["", f"## Known failures matched ({len(known_matched)})"])
+        lines.extend(f"- `{k}`" for k in known_matched)
+
+    timed_out_any = bool((build_res and build_res.get("timed_out")) or (test_res and test_res.get("timed_out")))
+    if timed_out_any and verify_log.exists():
+        tail = verify_log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+        lines.extend(["", "## Last 40 lines of verify.log", "```", *tail, "```"])
+
+    return "\n".join(lines) + "\n"
+
+
+def run_dotnet_verify(
+    root: Path,
+    job_id: str,
+    worktree: Path,
+    base_override: str | None = None,
+    no_baseline: bool = False,
+    timeout: int = 900,
+    project_slug: str | None = None,
+) -> dict[str, Any]:
+    from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
+
+    store = RepoBoardStore(root, project_slug=project_slug or root.name)
+    store.get_job(job_id)
+    policy = load_repo_policy(store.root, stack_hint="dotnet")
+    verify_cfg = policy.get("verify") or {}
+    base = base_override or policy["base_branch"]
+    solution = str(verify_cfg.get("solution") or f"{root.name}.sln")
+    test_project = str(verify_cfg.get("test_project") or "tests/")
+    wt = worktree.expanduser().resolve()
+    kf_path = store.factory_dir / "known-failures.txt"
+
+    started = time.monotonic()
+    head_sha = git_output(wt, ["rev-parse", "HEAD"])
+    changed = git_diff_files(wt, f"{base}...HEAD")
+    docs_only = len(changed) > 0 and all(f.endswith(".md") or f.startswith("docs/") for f in changed)
+
+    job_dir = store.factory_dir / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    verify_path = job_dir / "verify.md"
+    verify_log = job_dir / "verify.log"
+
+    if docs_only:
+        elapsed = int(time.monotonic() - started)
+        atomic_write_text(
+            verify_path,
+            f"VERDICT: PASS\n\nVerified commit `{head_sha}` in {elapsed}s (docs-only change; dotnet suite skipped).\n",
+        )
+        summary = {
+            "status": "PASS",
+            "head_sha": head_sha,
+            "regressions": [],
+            "known_failures": 0,
+            "pre_existing_unlisted": [],
+            "errors": [],
+            "duration_seconds": elapsed,
+        }
+        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+        store.emit_event(job_id, "verify.completed", summary)
+        sync_repo_to_db(store.root)
+        return {"job_id": job_id, **summary, "verify_file": str(verify_path)}
+
+    atomic_write_text(verify_log, f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha}\n")
+    atomic_write_text(
+        verify_path,
+        _render_dotnet_verify_md(
+            "RUNNING",
+            head_sha,
+            base,
+            0,
+            None,
+            None,
+            [],
+            [],
+            [],
+            [],
+            verify_log,
+            in_progress_note=f"Started at {utc_now_iso()} (pid {os.getpid()}). Running `dotnet build` and `dotnet test`.",
+        ),
+    )
+
+    errors: list[str] = []
+    known_matched: list[str] = []
+    pre_existing_unlisted: list[str] = []
+    regressions: list[str] = []
+    build_res: dict[str, Any] | None = None
+    test_res: dict[str, Any] | None = None
+
+    with tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        build_cmd = ["dotnet", "build", solution, "--no-restore"]
+        b_proc = run_cmd(build_cmd, wt, timeout=min(300, timeout), log_file=verify_log)
+        build_res = {
+            "command": " ".join(build_cmd),
+            "exit_code": b_proc.returncode,
+            "timed_out": b_proc.timed_out,
+            "output": b_proc.stdout.strip()[-2000:] if b_proc.returncode != 0 else "",
+        }
+        if b_proc.timed_out:
+            errors.append(f"dotnet build timed out after {min(300, timeout)}s")
+        elif b_proc.returncode != 0:
+            errors.append(f"dotnet build failed (exit {b_proc.returncode})")
+        else:
+            atomic_write_text(
+                verify_path,
+                _render_dotnet_verify_md(
+                    "RUNNING",
+                    head_sha,
+                    base,
+                    int(time.monotonic() - started),
+                    build_res,
+                    None,
+                    [],
+                    [],
+                    [],
+                    errors,
+                    verify_log,
+                    in_progress_note="Build succeeded. Running full xUnit suite...",
+                ),
+            )
+            trx_path = tmp_dir / "results.trx"
+            test_cmd = [
+                "dotnet",
+                "test",
+                test_project,
+                "--no-restore",
+                "--logger",
+                f"trx;LogFileName={trx_path}",
+            ]
+            t_proc = run_cmd(test_cmd, wt, timeout=timeout, log_file=verify_log)
+            parsed = parse_trx_results(trx_path, t_proc.returncode)
+            if t_proc.timed_out:
+                parsed["collection_or_runtime_error"] = True
+                errors.append(f"dotnet test timed out after {timeout}s")
+            elif parsed["collection_or_runtime_error"]:
+                errors.append(f"dotnet test exited {t_proc.returncode} with no parsed failed tests")
+
+            test_res = {
+                "command": f"dotnet test {test_project} --no-restore",
+                "exit_code": t_proc.returncode,
+                "timed_out": t_proc.timed_out,
+                "raw_tail": t_proc.stdout.strip()[-2000:] if (parsed["collection_or_runtime_error"] or t_proc.timed_out) else "",
+                **parsed,
+            }
+
+            known_entries = load_known_entries(kf_path)
+            known_matched = [fid for fid in parsed["failed_ids"] if fid in known_entries]
+            unlisted = [fid for fid in parsed["failed_ids"] if fid not in known_entries]
+
+            if unlisted:
+                if no_baseline:
+                    regressions = unlisted
+                else:
+                    baseline_wt = store.root / ".worktrees" / f".verify-baseline-{job_id}"
+                    try:
+                        if baseline_wt.exists():
+                            subprocess.run(
+                                ["git", "-C", str(store.root), "worktree", "remove", "--force", str(baseline_wt)],
+                                capture_output=True,
+                                text=True,
+                            )
+                        subprocess.run(
+                            ["git", "-C", str(store.root), "worktree", "add", "--detach", str(baseline_wt), base],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                        run_cmd(["dotnet", "restore", solution], baseline_wt, timeout=min(300, timeout), log_file=verify_log)
+                        run_cmd(["dotnet", "build", solution, "--no-restore"], baseline_wt, timeout=min(300, timeout), log_file=verify_log)
+                        filter_terms = "|".join(f"FullyQualifiedName~{u.split('(', 1)[0]}" for u in unlisted)
+                        base_trx = tmp_dir / "baseline.trx"
+                        run_cmd(
+                            [
+                                "dotnet",
+                                "test",
+                                test_project,
+                                "--no-restore",
+                                "--filter",
+                                filter_terms,
+                                "--logger",
+                                f"trx;LogFileName={base_trx}",
+                            ],
+                            baseline_wt,
+                            timeout=timeout,
+                            log_file=verify_log,
+                        )
+                        base_failed = set(parse_trx_results(base_trx)["failed_ids"])
+                        pre_existing_unlisted = [u for u in unlisted if u in base_failed]
+                        regressions = [u for u in unlisted if u not in base_failed]
+                    finally:
+                        if baseline_wt.exists():
+                            subprocess.run(
+                                ["git", "-C", str(store.root), "worktree", "remove", "--force", str(baseline_wt)],
+                                capture_output=True,
+                                text=True,
+                            )
+
+    elapsed = int(time.monotonic() - started)
+    status = "PASS" if (not errors and not regressions) else "FAIL"
+
+    atomic_write_text(
+        verify_path,
+        _render_dotnet_verify_md(
+            status,
+            head_sha,
+            base,
+            elapsed,
+            build_res,
+            test_res,
+            regressions,
+            pre_existing_unlisted,
+            known_matched,
+            errors,
+            verify_log,
+        ),
+    )
+
+    summary = {
+        "status": status,
+        "head_sha": head_sha,
+        "regressions": regressions,
+        "known_failures": len(known_matched),
+        "pre_existing_unlisted": pre_existing_unlisted,
+        "errors": errors,
+        "duration_seconds": elapsed,
+    }
+    store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+    store.emit_event(job_id, "verify.completed", summary)
+    sync_repo_to_db(store.root)
+    return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}

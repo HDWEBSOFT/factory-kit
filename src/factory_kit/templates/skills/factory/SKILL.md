@@ -1,17 +1,78 @@
 ---
 name: factory
-description: Run the shared software factory loop (spec → conditional spec-review → build in isolated worktree → parallel verify + picked reviewers → deterministic risk-gate → PR into base branch → post-merge sync). Delegates board/DB/verify/sync mutations to factory-kit (or local factory/cli.py when present).
+description: Run the lean v2 shared software factory via factory-kit. A feature goes through spec → conditional spec-review (auto-ready for ADR/brief-backed slices with zero Qs) → build (narrow tests) → parallel deterministic verify + plan-review (Opus principal + conditional security/uiux/e2e) → deterministic risk-gate → PR into base branch (Draft PR if open checks remain). Use for "/factory <feature>", "/factory --ready <feature>", "/factory revise <job-id> <note>", "/factory ready <job-id>", "/factory idea <text>", "/factory sync", "/factory next", "/factory approve <job-id>", "/factory rework <job-id> <note>", "/factory verified <job-id> <AC|all>", "/factory failed <job-id> <AC> <note>", "/factory checks", "/factory stats".
 ---
 
-# /factory (shared factory-kit workflow)
+# /factory: global orchestrator (v2 — factory-kit)
 
-Read `factory/config.json` and `factory/project.md` in the current repo root first.
-- All state mutations (`init-job`, `transition`, `plan-review`, `set-review`, `close-round`, `risk-gate`, `verify`, `sync`, checks) must go through `python3 factory/cli.py ...` (if present in the repo) or `factory-kit ...`. Never hand-edit `factory/board.json`.
-- Always check `factory-kit doctor` or `factory-kit serve` (`http://127.0.0.1:8787`) for the multi-project dashboard and live `verify.log` streaming.
+The session running this skill is **the orchestrator**. Run every board/lifecycle command through `factory-kit` from `ROOT` (never hand-edit `factory/board.json`; the `PreToolUse` hook enforces this). Read `ROOT/factory/config.json` and `ROOT/factory/project.md` first to learn the current project's `forge` (`github` | `azure` | `manual`), `policy.base_branch` (default `origin/dev`), and narrow stack conventions. Keep your own messages concise: one line per stage change.
 
-## Core loop
-1. **Spec:** Spawn `factory-spec-writer` (`JOB/spec.md`), then run `check-spec-gate`. Pause in `spec-review` for standalone jobs or any `Q` items; auto-advance ADR/brief-backed slices with zero `Q` items.
-2. **Build:** Work inside `.worktrees/<job-id>` on `factory/<job-id>`. On slice `1` of an ADR idea, publish `docs/adr/NNNN-<slug>.md` (bootstrapping `docs/adr/` if needed) and update `docs/adr/README.md`; on final slice `m`, mark it `Accepted; implemented`. Spawn `factory-builder` (narrow tests only).
-3. **Review round N:** Run `plan-review`, then run `verify` in parallel with ONLY the `picked` reviewers (`Picked reviewers: <list>` passed in each prompt). Rework failed checks/reviews up to `MAX_REWORKS = 2`.
-4. **Risk gate & PR:** Run deterministic `risk-gate`. On `APPROVE` (or `/factory approve`), catch up with base branch, re-run `verify` if merged, register unchecked manual ACs as open checks (opening a Draft PR if any remain), push `factory/<job-id>`, and open PR into base branch (`dev`/`main`).
-5. **Sync:** Run `/factory sync` (`factory-kit sync` or `python3 factory/cli.py sync`) to clean merged worktrees and prompt on remaining open checks.
+## Paths and rules
+
+- `ROOT` = current repository root (absolute). `JOB` = `ROOT/factory/jobs/<job-id>`.
+- Branch `factory/<job-id>`, worktree `ROOT/.worktrees/<job-id>`.
+- Base branch = `policy.base_branch` (e.g. `origin/dev`, remote `origin`, branch `dev`).
+- Settings: `MAX_REWORKS = 2` (review rounds 1–3). **Never merge into `dev`/`main` locally and never push `dev`/`main`: every job ends as a pull request.**
+
+## Commands
+
+### `/factory <feature>` (or `/factory --ready <feature>`)
+1. Run `factory-kit init-job --slug <slug> --title <title> --feature <text>` (pass `--idea-slug`, `--idea-n`, `--idea-m` when called from `/factory next`). Capture `{id, job_dir, branch, worktree}`.
+2. **Spec.** Spawn `factory-spec-writer` with `ROOT`, `JOB`, and `JOB/feature.md`. Verify `JOB/spec.md` exists.
+3. **Spec Gate.** Run `factory-kit check-spec-gate <job-id>`.
+   - **If `auto_ready: true`** or `--ready`: print assumptions, run `factory-kit transition <job-id> --stage build --round 1 --skip-gate spec-review-auto-ready` (or `spec-review-ready-flag`), and run **Build (start)**.
+   - **Otherwise:** run `factory-kit transition <job-id> --stage spec-review`. Tell the user the spec path, `ac_count`, and every item under `Assumptions / questions` verbatim. End with `/factory ready <job-id>` or `/factory revise <job-id> <note>`. Stop.
+
+### `/factory revise <job-id> <note>`
+Only for `spec-review`. Append dated note to `JOB/spec-notes.md`, snapshot `JOB/spec.md` → `JOB/spec.v<n>.md`, run `factory-kit transition <job-id> --stage spec`, re-run `factory-spec-writer` (revision mode), and re-run **Spec Gate**.
+
+### `/factory ready <job-id>`
+Only for `spec-review`. Append `Ready: <date>` to `JOB/spec-notes.md`, run `factory-kit transition <job-id> --stage build --round 1`, and run **Build (start)**.
+
+### Build (start)
+1. `git fetch origin <base>` then `git worktree add --no-track ROOT/.worktrees/<job-id> -b factory/<job-id> origin/<base>`.
+2. **ADR (first and final slice of an idea):**
+   - **First slice (`idea.n == 1`)** when `ROOT/factory/ideas/<slug>.adr.md` exists: pick next 4-digit `NNNN` from `git ls-tree --name-only origin/<base> docs/adr/` (starting at `0001`). Bootstrap `<worktree>/docs/adr/README.md` + `TEMPLATE.md` from `ROOT/docs/adr/` if missing on `origin/<base>`. Copy draft to `<worktree>/docs/adr/NNNN-<slug>.md` (`Accepted; implemented (<YYYY-MM-DD>)` if `idea.m == 1`, else `Accepted; not implemented (<YYYY-MM-DD>)`), add row to `<worktree>/docs/adr/README.md`, commit `docs(adr): add ADR-NNNN <title>`, and prepend `<!-- published as docs/adr/NNNN-<slug>.md in <job-id> -->` to the draft.
+   - **Final slice (`idea.n == idea.m` and `idea.n > 1`)** when `<worktree>/docs/adr/*-<slug>.md` exists: update its `## Status` and `docs/adr/README.md` row to `Accepted; implemented (<YYYY-MM-DD>)` and commit `docs(adr): mark ADR-NNNN implemented`.
+3. Spawn a fresh `factory-builder` giving it `ROOT`, `JOB`, `worktree`, `branch`, and `ROOT/factory/config.json`. Wait for `JOB/build.md`.
+4. Run **Review round 1**.
+
+### Review round N
+1. Run `factory-kit plan-review <job-id> --worktree <worktree> --round <N>`.
+2. In **one parallel batch**, launch:
+   - `factory-kit verify <job-id> --worktree <worktree>` (writes `JOB/verify.md`; skip only if `HEAD` matches `job.verify.head_sha` and `PASS`), **AND**
+   - **only the `picked` reviewers**, giving each `ROOT`, `JOB`, `worktree`, `JOB/round-N`, and `Picked reviewers: <picked list>`.
+3. Wait for `verify` AND all picked reviewers. For each reviewer, read line 1 of `review-*.md` and run `factory-kit set-review <job-id> --reviewer <key> --verdict <PASS|CHANGES>`.
+4. Run `factory-kit close-round <job-id> --head-sha <head_sha>`.
+5. Decide next step:
+   - **Verify PASS and all PASS/SKIP** → **Risk Gate**.
+   - **Verify FAIL or any CHANGES, and `N <= 2`** → run `factory-kit transition <job-id> --stage build --round <N+1>`, spawn a fresh `factory-builder`, wait for `build.md`, then **Review round N+1**.
+   - **`N >= 3`** → run `factory-kit transition <job-id> --stage needs-human --note "reviews or verify still failing after 3 rounds"` and stop.
+
+### Risk Gate
+Run `factory-kit risk-gate <job-id> --worktree <worktree>`.
+- If `APPROVE` → **Open PR**.
+- If `ESCALATE` → report triggers from `JOB/decision.md` and offer `/factory approve <job-id>` or `/factory rework <job-id> <note>`.
+
+### Open PR
+1. Verify `git -C <worktree> status --porcelain` is empty.
+2. Fetch `origin <base>`; if behind, merge `origin/<base>` into `<worktree>` (check for ADR number collision if applicable; abort on conflict → `needs-human`).
+3. If step 2 merged anything, re-run `factory-kit verify <job-id> --worktree <worktree>` (stop at `needs-human` on regression).
+4. Scan `JOB/build.md` under `## Acceptance criteria` for unchecked `- [ ]` items and register each via `factory-kit add-check <job-id> --ac <AC> --text "<text>" --how "<how>"`.
+5. Push `git -C <worktree> push -u origin factory/<job-id>`.
+6. Create PR using the repo's forge (pass `--draft` / `--draft true` whenever any open check exists):
+   - `github`: `gh pr create --base <base> --head factory/<job-id> ...`
+   - `azure`: `az repos pr create --detect true --source-branch factory/<job-id> --target-branch <base> ...` (construct URL `<repository.webUrl>/pullrequest/<pullRequestId>`).
+   - If PR creation fails, run `factory-kit transition <job-id> --stage needs-human --note "<reason>"` and stop — never transition to `pr-open` without `--pr <url>`.
+7. Run `factory-kit transition <job-id> --stage pr-open --pr <url> --draft-pr <true|false> --clear-note`. Share PR URL and open checks.
+
+### Maintenance commands
+- `/factory sync`: run `factory-kit sync --project <slug>` (offline fallback: `factory-kit sync --mark-merged <job-id> [--pr <url>]`). Prompt user on any `open_checks_prompts`.
+- `/factory idea <text>`: interactive brainstorming; use `codegraph_explore` (if `.codegraph/`), `AGENTS.md`, `factory/project.md`, and `docs/adr/`. Write `factory/ideas/<slug>.adr.md` from `docs/adr/TEMPLATE.md` and slices to `factory/backlog.md` as `- [ ] [<slug> <n>/<m>] <text> (adr: ideas/<slug>.adr.md)`.
+- `/factory next`: run `/factory sync` if any `pr-open` job exists, pick next unchecked item in `factory/backlog.md` (verifying slice `n-1` is `merged` when `n > 1`), tick to `- [x] ... → <job-id>` after `init-job`, and run `/factory <feature>` with ADR context.
+- `/factory verified <job-id> <AC|all> [note]`: run `factory-kit verify-all <job-id>` or `factory-kit verify-check <job-id> <AC>`. Clear `draft_pr` if `open_remaining == 0`.
+- `/factory failed <job-id> <AC> <note>`: run `factory-kit fail-check <job-id> <AC> --note <note>`.
+- `/factory checks`: run `factory-kit list-checks`.
+- `/factory stats`: run `factory-kit stats`.
+- `/factory approve <job-id>`: append approval date to `JOB/decision.md` and run **Open PR**.
+- `/factory rework <job-id> <note>`: append dated note to `JOB/human-note.md`, run `factory-kit transition <job-id> --stage build --round <next> --decision null --clear-note`, spawn fresh `factory-builder`, and re-run review/gate/PR.

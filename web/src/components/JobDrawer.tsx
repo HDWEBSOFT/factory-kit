@@ -102,41 +102,52 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
   const reviewFiles = detail?.artifacts.filter((a) => a.startsWith('round-') && a.endsWith('.md')) ?? [];
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs dark:bg-black/60" onClick={onClose}>
       <div
-        className="flex h-full w-full max-w-3xl flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="flex h-full w-full max-w-3xl flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between border-b border-zinc-800 px-5 py-4">
+        <div className="flex items-start justify-between border-b border-zinc-200 px-5 py-4 dark:border-zinc-800">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-xs text-zinc-200">{job.project}</span>
-              <span className="font-mono text-xs font-semibold text-indigo-300">{job.id}</span>
-              <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-xs text-indigo-200">{job.stage}</span>
+              <span className="rounded bg-zinc-100 px-2 py-0.5 font-mono text-xs text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                {job.project}
+              </span>
+              <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-300">{job.id}</span>
+              <span className="rounded bg-indigo-50 px-2 py-0.5 text-xs text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-200">
+                {job.stage}
+              </span>
               {job.decision && (
                 <span
                   className={`rounded px-2 py-0.5 text-xs font-medium ${
-                    job.decision === 'APPROVE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'
+                    job.decision === 'APPROVE'
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                      : 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
                   }`}
                 >
                   {job.decision}
                 </span>
               )}
             </div>
-            <h2 className="text-sm font-semibold text-zinc-100">{job.title}</h2>
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{job.title}</h2>
           </div>
-          <button onClick={onClose} className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">
+          <button
+            onClick={onClose}
+            className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex gap-1 border-b border-zinc-800 px-5 py-2 text-xs">
+        <div className="flex gap-1 border-b border-zinc-200 px-5 py-2 text-xs dark:border-zinc-800">
           {(['overview', 'spec', 'build', 'reviews', 'verify', 'checks'] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
               className={`rounded-md px-2.5 py-1 capitalize transition ${
-                tab === t ? 'bg-zinc-800 text-zinc-100 font-medium' : 'text-zinc-400 hover:text-zinc-200'
+                tab === t
+                  ? 'bg-zinc-100 text-zinc-900 font-medium dark:bg-zinc-800 dark:text-zinc-100'
+                  : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
               {t === 'verify' ? 'Verify & Log' : t === 'checks' ? `Checks (${detail?.checks.length ?? job.total_checks})` : t}
@@ -148,39 +159,39 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
           {tab === 'overview' && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/60">
                   <div className="text-zinc-500">Active time</div>
                   <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
                     {formatDuration(job.active_seconds)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/60">
                   <div className="text-zinc-500">Wait time</div>
                   <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
                     {formatDuration(job.wait_seconds)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/60">
                   <div className="text-zinc-500">Verify</div>
                   <div className="mt-1 font-mono text-sm font-semibold">
                     {job.verify_status ?? '—'} ({formatDuration(job.verify_duration_s)})
                   </div>
                 </div>
-                <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/60">
                   <div className="text-zinc-500">Rounds</div>
                   <div className="mt-1 font-mono text-sm font-semibold tabular-nums">{job.round}</div>
                 </div>
               </div>
 
-              <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-3 space-y-1.5">
+              <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-1.5 dark:border-zinc-800 dark:bg-zinc-900/40">
                 <div>
                   <span className="text-zinc-500">Branch: </span>
-                  <span className="font-mono text-zinc-200">{job.branch || '—'}</span>
+                  <span className="font-mono text-zinc-800 dark:text-zinc-200">{job.branch || '—'}</span>
                 </div>
                 {job.idea && (
                   <div>
                     <span className="text-zinc-500">Idea slice: </span>
-                    <span className="font-mono text-zinc-200">
+                    <span className="font-mono text-zinc-800 dark:text-zinc-200">
                       {job.idea.slug} ({job.idea.n}/{job.idea.m})
                     </span>
                   </div>
@@ -192,7 +203,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
                       href={job.pr}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+                      className="inline-flex items-center gap-1 text-sky-600 hover:underline dark:text-sky-400"
                     >
                       {job.pr} <ExternalLink className="h-3 w-3" />
                     </a>
@@ -202,16 +213,16 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
 
               {detail?.events && detail.events.length > 0 && (
                 <div>
-                  <h3 className="mb-2 text-xs font-semibold text-zinc-300">Event timeline</h3>
+                  <h3 className="mb-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300">Event timeline</h3>
                   <div className="space-y-1.5">
                     {detail.events.map((ev, idx) => (
                       <div
                         key={idx}
-                        className="flex items-center justify-between gap-3 rounded border border-zinc-800/80 bg-zinc-900/40 px-3 py-1.5"
+                        className="flex items-center justify-between gap-3 rounded border border-zinc-200 bg-zinc-50 px-3 py-1.5 dark:border-zinc-800/80 dark:bg-zinc-900/40"
                       >
                         <div className="flex items-center gap-2">
-                          <span className="font-mono text-[11px] text-indigo-300">{ev.event}</span>
-                          <span className="truncate font-mono text-[10px] text-zinc-400">
+                          <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-300">{ev.event}</span>
+                          <span className="truncate font-mono text-[10px] text-zinc-600 dark:text-zinc-400">
                             {JSON.stringify(ev.data)}
                           </span>
                         </div>
@@ -225,13 +236,13 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
           )}
 
           {tab === 'spec' && (
-            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
               {specArtifact.data?.content ?? (detail?.artifacts.includes('spec.md') ? 'Loading...' : 'No spec.md found.')}
             </pre>
           )}
 
           {tab === 'build' && (
-            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+            <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
               {buildArtifact.data?.content ?? (detail?.artifacts.includes('build.md') ? 'Loading...' : 'No build.md found.')}
             </pre>
           )}
@@ -249,15 +260,15 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
                         onClick={() => setSelectedReview(rf)}
                         className={`rounded border px-2 py-1 font-mono text-[11px] ${
                           selectedReview === rf
-                            ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                            ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/50 dark:bg-indigo-500/15 dark:text-indigo-200'
+                            : 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400'
                         }`}
                       >
                         {rf}
                       </button>
                     ))}
                   </div>
-                  <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+                  <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
                     {reviewArtifact.data?.content ?? 'Loading...'}
                   </pre>
                 </>
@@ -268,13 +279,13 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
           {tab === 'verify' && (
             <div className="space-y-4">
               {verifyArtifact.data?.content && (
-                <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 font-mono text-xs leading-relaxed text-zinc-200">
+                <pre className="whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-4 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-200">
                   {verifyArtifact.data.content}
                 </pre>
               )}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-zinc-300">Live log tail</span>
+                  <span className="font-semibold text-zinc-700 dark:text-zinc-300">Live log tail</span>
                   <div className="flex gap-1.5">
                     {logFiles.map((lf) => (
                       <button
@@ -282,8 +293,8 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
                         onClick={() => setSelectedLogFile(lf)}
                         className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
                           selectedLogFile === lf
-                            ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                            ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/50 dark:bg-indigo-500/15 dark:text-indigo-200'
+                            : 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400'
                         }`}
                       >
                         {lf}
@@ -291,7 +302,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
                     ))}
                   </div>
                 </div>
-                <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-black p-3 font-mono text-[11px] text-emerald-300/90">
+                <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-300 bg-zinc-950 p-3 font-mono text-[11px] text-emerald-300/90 dark:border-zinc-800 dark:bg-black">
                   {liveLogText || 'Waiting for log output...'}
                 </pre>
               </div>
@@ -313,34 +324,41 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
               )}
               {detail?.checks.length === 0 && <p className="text-zinc-500">No manual checks recorded.</p>}
               {detail?.checks.map((c) => (
-                <div key={c.ac} className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3 space-y-2">
+                <div
+                  key={c.ac}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-2 dark:border-zinc-800 dark:bg-zinc-900/50"
+                >
                   <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold text-zinc-200">{c.ac}</span>
+                    <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">{c.ac}</span>
                     <span
                       className={`rounded px-2 py-0.5 text-[10px] font-medium ${
                         c.status === 'verified'
-                          ? 'bg-emerald-500/15 text-emerald-300'
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
                           : c.status === 'failed'
-                            ? 'bg-rose-500/15 text-rose-300'
-                            : 'bg-amber-500/15 text-amber-300'
+                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
+                            : 'bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
                       }`}
                     >
                       {c.status}
                     </span>
                   </div>
-                  <p className="text-zinc-300">{c.text}</p>
-                  {c.how && <pre className="whitespace-pre-wrap rounded bg-zinc-950 p-2 font-mono text-[11px] text-zinc-400">{c.how}</pre>}
+                  <p className="text-zinc-700 dark:text-zinc-300">{c.text}</p>
+                  {c.how && (
+                    <pre className="whitespace-pre-wrap rounded bg-zinc-100 p-2 font-mono text-[11px] text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
+                      {c.how}
+                    </pre>
+                  )}
                   {c.status !== 'verified' && (
                     <div className="flex gap-2">
                       <button
                         onClick={() => verifyMut.mutate({ ac: c.ac })}
-                        className="inline-flex items-center gap-1 rounded bg-emerald-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-emerald-600"
+                        className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] text-white hover:bg-emerald-500"
                       >
                         <Check className="h-3 w-3" /> Verified
                       </button>
                       <button
                         onClick={() => failMut.mutate({ ac: c.ac })}
-                        className="inline-flex items-center gap-1 rounded bg-rose-600/80 px-2.5 py-1 text-[11px] text-white hover:bg-rose-600"
+                        className="inline-flex items-center gap-1 rounded bg-rose-600 px-2.5 py-1 text-[11px] text-white hover:bg-rose-500"
                       >
                         <AlertTriangle className="h-3 w-3" /> Failed
                       </button>
