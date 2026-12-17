@@ -106,6 +106,24 @@ def test_install_dry_run_and_symlinks(tmp_path: Path) -> None:
     assert os.path.islink(claude_dir / "agents" / "factory-principal.md")
 
 
+def test_install_antigravity_plugin(tmp_path: Path) -> None:
+    agy_dir = tmp_path / "agy-plugin"
+    assert cli.main(["install", "--target", "antigravity", "--antigravity-dir", str(agy_dir), "--dry-run"]) == 0
+    assert not agy_dir.exists()
+
+    assert cli.main(["install", "--target", "antigravity", "--antigravity-dir", str(agy_dir)]) == 0
+    manifest = json.loads((agy_dir / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "factory-kit"
+    assert set(manifest.keys()) <= {"name", "displayName", "version", "description", "repository", "suggestedPrompts"}
+
+    hooks = json.loads((agy_dir / "hooks.json").read_text(encoding="utf-8"))
+    cmd = hooks["factory-kit-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "--runtime antigravity" in cmd
+    assert (agy_dir / "skills" / "factory" / "SKILL.md").is_symlink()
+    assert (agy_dir / "agents" / "factory-builder.md").is_symlink()
+    assert (agy_dir / "agents" / "factory-principal.md").is_symlink()
+
+
 def test_detect_dotnet_slnx_multi_test_and_hybrid_frontend(tmp_path: Path) -> None:
     repo = tmp_path / "hybrid-app"
     repo.mkdir()

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from factory_kit import cli
 from factory_kit.config import register_project_in_config
-from factory_kit.guard import evaluate_payload
+from factory_kit.guard import evaluate_payload, run_guard_stdin
 from factory_kit.server import create_app
 
 
@@ -147,6 +147,50 @@ def test_guard_noops_outside_factory_and_blocks_inside(tmp_path: Path) -> None:
         }
     )
     assert code_ro == 2
+
+
+def test_guard_antigravity_camelcase_stdout_json(tmp_path: Path, monkeypatch, capsys) -> None:
+    import io
+
+    inside = tmp_path / "factory-repo"
+    (inside / "factory").mkdir(parents=True)
+    (inside / "factory" / "board.json").write_text('{"jobs": []}', encoding="utf-8")
+
+    for payload_obj in (
+        {
+            "cwd": str(inside),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin dev"}},
+        },
+        {
+            "cwd": str(inside),
+            "toolCall": {"name": "write_file", "args": {"Path": str(inside / "factory" / "board.json")}},
+        },
+        {
+            "cwd": str(inside),
+            "toolCall": {"name": "read_file", "args": {"Path": str(inside / "factory" / "sessions" / "admin.storage.json")}},
+        },
+    ):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload_obj)))
+        rc = run_guard_stdin(runtime="antigravity")
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out.strip())
+        assert out["decision"] == "deny"
+        assert out["reason"]
+
+    # Safe command inside factory-repo returns {} with exit 0
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "cwd": str(inside),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+                }
+            )
+        ),
+    )
+    assert run_guard_stdin(runtime="antigravity") == 0
+    assert json.loads(capsys.readouterr().out.strip()) == {}
 
 
 def test_api_exclude_projects_filters_jobs_checks_and_stats(tmp_path: Path, monkeypatch) -> None:

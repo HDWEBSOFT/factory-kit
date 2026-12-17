@@ -1,4 +1,4 @@
-"""Shared Claude Code PreToolUse guardrail hook."""
+"""Shared Claude Code & Antigravity PreToolUse guardrail hook."""
 
 from __future__ import annotations
 
@@ -17,6 +17,20 @@ READONLY_AGENTS = {
     "factory-uiux",
     "factory-e2e",
 }
+
+WRITE_TOOLS = {
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+}
+READ_TOOLS = {"Read", "read_file", "view_file"}
+SHELL_TOOLS = {"Bash", "run_command"}
 
 SESSION_INSPECT_CMDS = {
     "cat",
@@ -61,7 +75,15 @@ def _norm_path(raw: str, cwd: str | None) -> str:
 
 
 def _extract_file_path(tool_input: dict[str, Any]) -> str:
-    for key in ("file_path", "path", "target_file"):
+    for key in ("file_path", "path", "target_file", "Path", "TargetFile", "AbsolutePath"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_command(tool_input: dict[str, Any]) -> str:
+    for key in ("command", "CommandLine", "commandLine"):
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -159,22 +181,30 @@ def _check_bash(cmd: str) -> str | None:
 
 
 def evaluate_payload(payload: dict[str, Any]) -> tuple[int, str | None]:
-    tool_name = str(payload.get("tool_name") or "")
-    tool_input = payload.get("tool_input") or {}
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        tool_name = str(tool_call.get("name") or "")
+        tool_input = tool_call.get("args") or {}
+    else:
+        tool_name = str(payload.get("tool_name") or "")
+        tool_input = payload.get("tool_input") or {}
     if not isinstance(tool_input, dict):
         tool_input = {}
+
     cwd = payload.get("cwd")
+    if not cwd and isinstance(payload.get("workspacePaths"), list) and payload["workspacePaths"]:
+        cwd = payload["workspacePaths"][0]
     agent_type = str(payload.get("agent_type") or payload.get("subagent_type") or "").strip()
 
     raw_path = _extract_file_path(tool_input)
     norm_path = _norm_path(raw_path, str(cwd) if cwd else None)
-    cmd = str(tool_input.get("command") or "")
+    cmd = _extract_command(tool_input)
 
     # Only enforce inside repos managed by factory-kit / factory/, or when a factory-* subagent runs
     if agent_type not in READONLY_AGENTS and not _has_factory_context(str(cwd) if cwd else None, norm_path, cmd):
         return 0, None
 
-    if tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+    if tool_name in WRITE_TOOLS:
         protected = _is_protected_state_file(norm_path)
         if protected:
             return 2, f"Direct edits to {protected} are forbidden. Use factory-kit / factory/cli.py."
@@ -183,10 +213,10 @@ def evaluate_payload(payload: dict[str, Any]) -> tuple[int, str | None]:
         if agent_type in READONLY_AGENTS and not _is_inside_factory_jobs(norm_path):
             return 2, f"Read-only agent '{agent_type}' may only write inside factory/jobs/<job-id>/."
 
-    if tool_name == "Read" and _is_session_path(norm_path):
+    if tool_name in READ_TOOLS and _is_session_path(norm_path):
         return 2, "Reading factory/sessions/ files is forbidden."
 
-    if tool_name == "Bash":
+    if tool_name in SHELL_TOOLS:
         reason = _check_bash(cmd)
         if reason:
             return 2, reason
@@ -194,15 +224,34 @@ def evaluate_payload(payload: dict[str, Any]) -> tuple[int, str | None]:
     return 0, None
 
 
-def run_guard_stdin() -> int:
+def run_guard_stdin(runtime: str = "auto") -> int:
     try:
         raw = sys.stdin.read()
         if not raw.strip():
+            if runtime == "antigravity":
+                print("{}")
             return 0
         payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            payload = {}
     except Exception:
+        if runtime == "antigravity":
+            print("{}")
         return 0
+
+    eff_runtime = (
+        "antigravity"
+        if runtime == "antigravity" or (runtime == "auto" and isinstance(payload.get("toolCall"), dict))
+        else "claude"
+    )
     code, msg = evaluate_payload(payload)
+    if eff_runtime == "antigravity":
+        if code != 0 and msg:
+            print(json.dumps({"decision": "deny", "reason": msg}))
+        else:
+            print("{}")
+        return 0
+
     if code != 0 and msg:
         return _block(msg)
     return 0

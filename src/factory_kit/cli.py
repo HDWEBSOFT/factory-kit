@@ -361,14 +361,7 @@ def _merge_pretooluse_hook(settings: dict[str, Any], hook_cmd: str) -> tuple[dic
     return settings, True
 
 
-def cmd_install(args: argparse.Namespace) -> int:
-    claude_dir = Path(args.claude_dir or (Path.home() / ".claude")).expanduser().resolve()
-    tmpl_root = _templates_root()
-    dry_run = bool(args.dry_run)
-    fk_bin = shutil.which("factory-kit")
-    default_hook_cmd = f"{fk_bin} guard" if fk_bin else f"{sys.executable} -m factory_kit.cli guard"
-    hook_cmd = args.hook_command or default_hook_cmd
-
+def _install_claude(claude_dir: Path, tmpl_root: Path, hook_cmd: str, dry_run: bool) -> list[dict[str, str]]:
     actions: list[dict[str, str]] = []
     agents_src = tmpl_root / "agents"
     agents_dst = claude_dir / "agents"
@@ -406,7 +399,102 @@ def cmd_install(args: argparse.Namespace) -> int:
                 shutil.copyfile(settings_path, settings_path.with_suffix(".json.bak"))
             settings_path.write_text(json.dumps(updated_settings, indent=2) + "\n", encoding="utf-8")
 
-    print(json.dumps({"claude_dir": str(claude_dir), "dry_run": dry_run, "actions": actions}, indent=2))
+    return actions
+
+
+def _install_antigravity(plugin_dir: Path, tmpl_root: Path, hook_cmd: str, dry_run: bool) -> list[dict[str, str]]:
+    actions: list[dict[str, str]] = []
+    agy_root = tmpl_root / "antigravity"
+    agents_src = agy_root / "agents"
+    agents_dst = plugin_dir / "agents"
+    skill_src = agy_root / "skills" / "factory" / "SKILL.md"
+    skill_dst = plugin_dir / "skills" / "factory" / "SKILL.md"
+
+    manifest = {
+        "name": "factory-kit",
+        "displayName": "Factory Kit",
+        "version": __version__,
+        "description": "Shared software factory orchestrator (/factory), spec/build/review subagents, deterministic verification, and guardrails.",
+        "repository": "https://github.com/quynhlv/factory-kit",
+        "suggestedPrompts": [
+            "/factory idea Explore architecture and slice a new feature into factory/backlog.md",
+            "/factory next Run the next backlog slice through spec, build, parallel verify/review, and PR",
+            "/factory stats Show cross-project factory job stats and open manual checks",
+        ],
+    }
+    manifest_path = plugin_dir / "plugin.json"
+    actions.append({"kind": "write", "dst": str(manifest_path)})
+    if not dry_run:
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    agy_hook_cmd = hook_cmd if "--runtime" in hook_cmd else f"{hook_cmd} --runtime antigravity"
+    hooks_cfg = {
+        "factory-kit-guard": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command|write_file|edit_file|read_file",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": agy_hook_cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    hooks_path = plugin_dir / "hooks.json"
+    actions.append({"kind": "hook", "dst": str(hooks_path), "command": agy_hook_cmd})
+    if not dry_run:
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+
+    for src in sorted(agents_src.glob("factory-*.md")):
+        dst = agents_dst / src.name
+        actions.append({"kind": "symlink", "src": str(src), "dst": str(dst)})
+        if not dry_run:
+            agents_dst.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink() or dst.exists():
+                dst.unlink()
+            dst.symlink_to(src)
+
+    actions.append({"kind": "symlink", "src": str(skill_src), "dst": str(skill_dst)})
+    if not dry_run:
+        skill_dst.parent.mkdir(parents=True, exist_ok=True)
+        if skill_dst.is_symlink() or skill_dst.exists():
+            skill_dst.unlink()
+        skill_dst.symlink_to(skill_src)
+
+    return actions
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    target = getattr(args, "target", "claude") or "claude"
+    tmpl_root = _templates_root()
+    dry_run = bool(args.dry_run)
+    fk_bin = shutil.which("factory-kit")
+    default_hook_cmd = f"{fk_bin} guard" if fk_bin else f"{sys.executable} -m factory_kit.cli guard"
+    hook_cmd = args.hook_command or default_hook_cmd
+
+    out: dict[str, Any] = {"target": target, "dry_run": dry_run}
+    actions: list[dict[str, str]] = []
+
+    if target in ("claude", "all"):
+        claude_dir = Path(args.claude_dir or (Path.home() / ".claude")).expanduser().resolve()
+        out["claude_dir"] = str(claude_dir)
+        actions.extend(_install_claude(claude_dir, tmpl_root, hook_cmd, dry_run))
+
+    if target in ("antigravity", "all"):
+        agy_dir = Path(
+            getattr(args, "antigravity_dir", None) or (Path.home() / ".gemini" / "config" / "plugins" / "factory-kit")
+        ).expanduser().resolve()
+        out["antigravity_dir"] = str(agy_dir)
+        actions.extend(_install_antigravity(agy_dir, tmpl_root, hook_cmd, dry_run))
+
+    out["actions"] = actions
+    print(json.dumps(out, indent=2))
     return 0
 
 
@@ -422,6 +510,16 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         else []
     )
     global_skill = (claude_dir / "skills" / "factory" / "SKILL.md").exists()
+
+    agy_dir = Path.home() / ".gemini" / "config" / "plugins" / "factory-kit"
+    agy_agents = (
+        sorted(p.name for p in (agy_dir / "agents").glob("factory-*.md"))
+        if (agy_dir / "agents").exists()
+        else []
+    )
+    agy_skill = (agy_dir / "skills" / "factory" / "SKILL.md").exists()
+    agy_hooks = (agy_dir / "hooks.json").exists()
+    agy_manifest = (agy_dir / "plugin.json").exists()
 
     engine = create_db_engine()
     init_db(engine)
@@ -449,6 +547,13 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "claude_global": {
             "agents": global_agents,
             "skill_installed": global_skill,
+        },
+        "antigravity_plugin": {
+            "plugin_dir": str(agy_dir),
+            "installed": agy_manifest,
+            "hooks_installed": agy_hooks,
+            "skill_installed": agy_skill,
+            "agents": agy_agents,
         },
         "tools": tools,
     }
@@ -899,8 +1004,8 @@ def cmd_auth_refresh(args: argparse.Namespace) -> int:
     return rc
 
 
-def cmd_guard(_args: argparse.Namespace) -> int:
-    return run_guard_stdin()
+def cmd_guard(args: argparse.Namespace) -> int:
+    return run_guard_stdin(runtime=getattr(args, "runtime", "auto"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -929,9 +1034,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--forge", choices=("github", "azure", "manual"))
     p_reg.add_argument("--base")
 
-    p_ins = sub.add_parser("install", help="Install shared Claude Code agents, skill, and guard hook globally")
+    p_ins = sub.add_parser("install", help="Install shared agents, skill, and guard hook globally")
+    p_ins.add_argument("--target", choices=("claude", "antigravity", "all"), default="claude")
     p_ins.add_argument("--claude-dir", help="Target Claude config dir (default: ~/.claude)")
-    p_ins.add_argument("--hook-command", help="Override command placed in settings.json PreToolUse")
+    p_ins.add_argument(
+        "--antigravity-dir",
+        help="Target Antigravity plugin dir (default: ~/.gemini/config/plugins/factory-kit)",
+    )
+    p_ins.add_argument("--hook-command", help="Override guard command placed in hook configs")
     p_ins.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("doctor", help="Check local toolchains, DB health, and Claude setup")
@@ -1087,7 +1197,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--out")
     p_ar.add_argument("--project")
 
-    sub.add_parser("guard", help="Run Claude Code PreToolUse guardrail hook from stdin")
+    p_gd = sub.add_parser("guard", help="Run PreToolUse guardrail hook from stdin")
+    p_gd.add_argument("--runtime", choices=("auto", "claude", "antigravity"), default="auto")
     return parser
 
 

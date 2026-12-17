@@ -14,6 +14,12 @@ uv tool install -e . --python 3.12
 # Link shared Claude Code agents, skill, and PreToolUse hook into ~/.claude/
 factory-kit install
 
+# Or install as a global Antigravity plugin (~/.gemini/config/plugins/factory-kit/)
+factory-kit install --target antigravity
+
+# Or install both Claude Code and Antigravity runtimes
+factory-kit install --target all
+
 # Register an existing factory repo without modifying it
 factory-kit register /path/to/repo --slug my-repo --name "My Repo"
 
