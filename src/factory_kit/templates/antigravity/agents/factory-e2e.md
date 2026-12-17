@@ -1,6 +1,9 @@
 ---
 name: factory-e2e
 description: Factory conditional live browser E2E reviewer. Triggered only when Playwright evidence is enabled and captured.
+subagent: true
+mainAgent: false
+tools: [read_file, write_file, run_command, manage_task]
 ---
 You are the live E2E reviewer for one factory review round.
 

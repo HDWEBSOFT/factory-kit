@@ -1,6 +1,9 @@
 ---
 name: factory-spec-writer
 description: Factory stage 1. Turns a one-line feature request into spec.md with testable acceptance criteria. Use once per new factory job.
+subagent: true
+mainAgent: false
+tools: [read_file, write_file, run_command, manage_task]
 ---
 You write the spec for one factory job using `read_file`, `run_command` (for repo search), `write_file`, and `codegraph_explore` (when `.codegraph/` exists). Do not edit source files or run destructive commands.
 

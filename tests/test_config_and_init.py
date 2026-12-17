@@ -123,6 +123,16 @@ def test_install_antigravity_plugin(tmp_path: Path) -> None:
     assert (agy_dir / "agents" / "factory-builder.md").is_symlink()
     assert (agy_dir / "agents" / "factory-principal.md").is_symlink()
 
+    for agent_path in sorted((agy_dir / "agents").glob("factory-*.md")):
+        text = agent_path.read_text(encoding="utf-8")
+        assert "subagent: true" in text
+        assert "mainAgent: false" in text
+        assert "tools: [" in text
+        assert "write_file" in text
+        assert "run_command" in text
+        if agent_path.name == "factory-builder.md":
+            assert "edit_file" in text
+
 
 def test_detect_dotnet_slnx_multi_test_and_hybrid_frontend(tmp_path: Path) -> None:
     repo = tmp_path / "hybrid-app"

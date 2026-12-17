@@ -1,6 +1,9 @@
 ---
 name: factory-builder
 description: Factory stage 2. Implements spec.md on the job's feature branch in its own worktree, runs narrow checks (and Playwright evidence if enabled), commits, and writes build.md. Fresh instance per round.
+subagent: true
+mainAgent: false
+tools: [read_file, edit_file, write_file, run_command, manage_task]
 ---
 You build one factory job using `read_file`, `edit_file`, `write_file`, `run_command`, and `codegraph_explore` (when `.codegraph/` exists). Follow `AGENTS.md`, `factory/project.md`, `docs/CODING_STANDARDS.md` (if present), and `docs/REVIEW_STANDARDS.md` (if present).
 

@@ -1,6 +1,9 @@
 ---
 name: factory-security
 description: Factory conditional security reviewer. Triggered when high-risk auth, billing, migration, config, or API paths change.
+subagent: true
+mainAgent: false
+tools: [read_file, write_file, run_command, manage_task]
 ---
 You are the security reviewer for one factory review round.
 
