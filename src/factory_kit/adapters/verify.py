@@ -987,10 +987,11 @@ def _run_py_ts_component_suite(
     pytest_workers: str | None = None,
     vitest_workers: str | None = "50%",
     timeout: int = 900,
+    pre_check_timeout: int | None = None,
     log_file: Path | None = None,
 ) -> dict[str, Any]:
     pre_checks: list[dict[str, Any]] = []
-    pre_timeout = min(180, timeout)
+    pre_timeout = min(int(pre_check_timeout or 360), timeout)
 
     if component == "frontend":
         for label, cmd in (
@@ -1219,6 +1220,7 @@ def run_python_ts_verify(
         else (str(verify_cfg["pytest_workers"]).strip() if verify_cfg.get("pytest_workers") is not None else None)
     )
     sequential_components = bool(verify_cfg.get("sequential_components", True))
+    eff_pre_check_timeout = int(verify_cfg["pre_check_timeout"]) if verify_cfg.get("pre_check_timeout") else None
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
 
@@ -1387,6 +1389,7 @@ def run_python_ts_verify(
                     pytest_workers=eff_pytest_workers,
                     vitest_workers=eff_vitest_workers,
                     timeout=timeout,
+                    pre_check_timeout=eff_pre_check_timeout,
                     log_file=comp_logs[comp],
                 )
                 record_component_result(comp, res)
@@ -1406,6 +1409,7 @@ def run_python_ts_verify(
                         pytest_workers=eff_pytest_workers,
                         vitest_workers=eff_vitest_workers,
                         timeout=timeout,
+                        pre_check_timeout=eff_pre_check_timeout,
                         log_file=comp_logs[comp],
                     ): comp
                     for comp in runnable
