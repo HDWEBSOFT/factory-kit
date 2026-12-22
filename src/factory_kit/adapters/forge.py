@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from factory_kit.adapters.verify import terminate_stale_verify
 from factory_kit.config import load_repo_policy, utc_now_iso
 from factory_kit.db.models import Project
 from factory_kit.ingest import RepoBoardStore, ingest_project, set_stage
@@ -44,6 +45,7 @@ def apply_pr_sync_state(
         completed_note = f"PR {pr_label} completed" if pr_label else "PR completed"
 
         if not dry_run:
+            terminate_stale_verify(store.factory_dir / "jobs" / job_id)
             if wt_path.exists():
                 rm_proc = subprocess.run(
                     ["git", "-C", str(store.root), "worktree", "remove", str(wt_path)],
@@ -86,6 +88,7 @@ def apply_pr_sync_state(
     if st_lower in ("abandoned", "closed"):
         abandoned_note = f"PR {pr_label} was abandoned" if pr_label else "PR was abandoned"
         if not dry_run:
+            terminate_stale_verify(store.factory_dir / "jobs" / job_id)
             now_iso = utc_now_iso()
 
             def mutate(j: dict[str, Any]) -> dict[str, Any]:

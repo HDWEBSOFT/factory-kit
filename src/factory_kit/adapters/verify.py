@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,133 @@ class CmdResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+
+
+_PROC_LOCK = threading.Lock()
+_ACTIVE_CHILD_PGIDS: set[int] = set()
+_ACTIVE_PID_FILES: set[Path] = set()
+
+
+def _write_verify_pid_file(pid_path: Path) -> None:
+    payload = {
+        "pid": os.getpid(),
+        "pgid": os.getpgrp(),
+        "child_pgids": sorted(_ACTIVE_CHILD_PGIDS),
+        "updated": utc_now_iso(),
+    }
+    try:
+        atomic_write_text(pid_path, json.dumps(payload) + "\n")
+    except OSError:
+        pass
+
+
+def _sync_active_pid_files() -> None:
+    for pid_path in list(_ACTIVE_PID_FILES):
+        _write_verify_pid_file(pid_path)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _pid_looks_like_factory_verify(pid: int) -> bool:
+    try:
+        proc = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    cmd = (proc.stdout or "").lower()
+    return "factory-kit" in cmd or "factory_kit" in cmd or "verify" in cmd
+
+
+def terminate_stale_verify(job_dir: Path) -> bool:
+    """Stop any lingering verify process and its child process groups recorded in `verify.pid`."""
+    pid_path = job_dir / "verify.pid"
+    if not pid_path.exists():
+        return False
+    try:
+        raw = pid_path.read_text(encoding="utf-8").strip()
+        data = json.loads(raw) if raw.startswith("{") else {"pid": int(raw)}
+    except (OSError, ValueError, json.JSONDecodeError):
+        pid_path.unlink(missing_ok=True)
+        return False
+
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp()
+    killed = False
+
+    child_pgids = [int(p) for p in (data.get("child_pgids") or []) if isinstance(p, int) and p > 0 and p != my_pgid]
+    for pgid in child_pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            killed = True
+        except OSError:
+            pass
+
+    stale_pid = data.get("pid")
+    if isinstance(stale_pid, int) and stale_pid > 0 and stale_pid != my_pid and _pid_is_alive(stale_pid):
+        if _pid_looks_like_factory_verify(stale_pid):
+            try:
+                os.kill(stale_pid, signal.SIGTERM)
+                killed = True
+            except OSError:
+                pass
+
+    if killed:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            still_up = (
+                isinstance(stale_pid, int)
+                and stale_pid > 0
+                and stale_pid != my_pid
+                and _pid_is_alive(stale_pid)
+            )
+            if not still_up:
+                break
+            time.sleep(0.1)
+        for pgid in child_pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        if isinstance(stale_pid, int) and stale_pid > 0 and stale_pid != my_pid and _pid_is_alive(stale_pid):
+            if _pid_looks_like_factory_verify(stale_pid):
+                try:
+                    os.kill(stale_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    pid_path.unlink(missing_ok=True)
+    return killed
+
+
+@contextlib.contextmanager
+def _verify_pid_guard(job_dir: Path) -> Iterator[None]:
+    job_dir.mkdir(parents=True, exist_ok=True)
+    terminate_stale_verify(job_dir)
+    pid_path = job_dir / "verify.pid"
+    with _PROC_LOCK:
+        _ACTIVE_PID_FILES.add(pid_path)
+        _write_verify_pid_file(pid_path)
+    try:
+        yield
+    finally:
+        with _PROC_LOCK:
+            _ACTIVE_PID_FILES.discard(pid_path)
+        try:
+            if pid_path.exists():
+                cur = json.loads(pid_path.read_text(encoding="utf-8"))
+                if cur.get("pid") == os.getpid():
+                    pid_path.unlink(missing_ok=True)
+        except (OSError, ValueError, json.JSONDecodeError):
+            pid_path.unlink(missing_ok=True)
 
 
 def run_cmd(
@@ -60,6 +189,9 @@ def run_cmd(
             shell=shell,
             start_new_session=True,
         )
+        with _PROC_LOCK:
+            _ACTIVE_CHILD_PGIDS.add(proc.pid)
+            _sync_active_pid_files()
         timed_out = False
         try:
             proc.wait(timeout=timeout)
@@ -80,6 +212,10 @@ def run_cmd(
             fh.seek(0, os.SEEK_END)
             fh.write(f"\n[TIMEOUT] Command exceeded {timeout}s and was terminated (pgid={proc.pid}).\n")
             fh.flush()
+        finally:
+            with _PROC_LOCK:
+                _ACTIVE_CHILD_PGIDS.discard(proc.pid)
+                _sync_active_pid_files()
 
         fh.seek(start_offset)
         captured = fh.read()
@@ -526,7 +662,7 @@ def run_dotnet_verify(
     test_results: list[dict[str, Any]] = []
     frontend_results: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
+    with _verify_pid_guard(job_dir), tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
         tmp_dir = Path(tmp_str)
         if run_dotnet:
             build_cmd = ["dotnet", "build", solution, "--no-restore"]
@@ -1077,6 +1213,12 @@ def run_python_ts_verify(
     base = base_override or policy["base_branch"]
     configured_components = [str(c).strip() for c in (verify_cfg.get("components") or []) if str(c).strip()] or None
     eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "50%")
+    eff_pytest_workers = (
+        pytest_workers
+        if pytest_workers is not None
+        else (str(verify_cfg["pytest_workers"]).strip() if verify_cfg.get("pytest_workers") is not None else None)
+    )
+    sequential_components = bool(verify_cfg.get("sequential_components", True))
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
 
@@ -1114,17 +1256,23 @@ def run_python_ts_verify(
         return {"job_id": job_id, **summary, "verify_file": str(verify_path)}
 
     runnable = [c for c in components if (wt / c).exists()]
+    run_parallel = (not sequential_components) and len(runnable) > 1
     comp_logs = (
         {c: job_dir / f"verify-{c}.log" for c in runnable}
-        if len(runnable) > 1
+        if run_parallel
         else {c: verify_log for c in runnable}
     )
 
-    if len(runnable) > 1:
+    if run_parallel:
         live_logs_desc = ", ".join(f"{c}: `{comp_logs[c].name}`" for c in runnable)
         initial_note = (
             f"Started at {utc_now_iso()} (pid {os.getpid()}). "
             f"Running in parallel: {', '.join(runnable)} (live logs: {live_logs_desc})."
+        )
+    elif len(runnable) > 1:
+        initial_note = (
+            f"Started at {utc_now_iso()} (pid {os.getpid()}). "
+            f"Running sequentially: {', '.join(runnable)}."
         )
     else:
         initial_note = f"Started at {utc_now_iso()} (pid {os.getpid()}). Running: {', '.join(runnable or components)}."
@@ -1156,7 +1304,7 @@ def run_python_ts_verify(
     all_regressions: list[str] = []
     pre_check_failures: list[str] = []
 
-    with tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
+    with _verify_pid_guard(job_dir), tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
         tmp_dir = Path(tmp_str)
         pending_baseline: list[tuple[str, list[str]]] = []
         results_by_comp: dict[str, dict[str, Any]] = {}
@@ -1230,13 +1378,13 @@ def run_python_ts_verify(
         if "frontend" in runnable:
             _prepare_frontend_node_modules(store.root / "frontend", wt / "frontend", log_file=verify_log)
 
-        if len(runnable) <= 1:
+        if not run_parallel:
             for comp in runnable:
                 res = _run_py_ts_component_suite(
                     comp,
                     wt / comp,
                     tmp_dir,
-                    pytest_workers=pytest_workers,
+                    pytest_workers=eff_pytest_workers,
                     vitest_workers=eff_vitest_workers,
                     timeout=timeout,
                     log_file=comp_logs[comp],
@@ -1255,7 +1403,7 @@ def run_python_ts_verify(
                         comp,
                         wt / comp,
                         tmp_dir,
-                        pytest_workers=pytest_workers,
+                        pytest_workers=eff_pytest_workers,
                         vitest_workers=eff_vitest_workers,
                         timeout=timeout,
                         log_file=comp_logs[comp],

@@ -172,6 +172,7 @@ STACK_PRESETS: dict[str, dict[str, Any]] = {
         "verify": {
             "kind": "python-ts",
             "vitest_workers": "50%",
+            "sequential_components": True,
             "timeout": 900,
         },
     },

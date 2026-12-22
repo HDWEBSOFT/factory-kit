@@ -18,6 +18,7 @@ from factory_kit.adapters.verify import (
     parse_trx_results,
     parse_vitest_json,
     run_cmd,
+    terminate_stale_verify,
 )
 from factory_kit.ingest import RepoBoardStore
 
@@ -171,6 +172,26 @@ def test_prepare_frontend_node_modules_clones_matching_lockfile_and_skips_mismat
 
     # Idempotent when already present
     assert _prepare_frontend_node_modules(root_fe, wt_fe) is None
+
+
+def test_terminate_stale_verify_kills_child_pgid_and_removes_pid_file(tmp_path: Path) -> None:
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        pid_file = job_dir / "verify.pid"
+        pid_file.write_text(
+            json.dumps({"pid": 99999999, "pgid": 99999999, "child_pgids": [child.pid]}),
+            encoding="utf-8",
+        )
+        assert terminate_stale_verify(job_dir) is True
+        assert child.wait(timeout=5) != 0
+        assert not pid_file.exists()
+        assert terminate_stale_verify(job_dir) is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
 
 
 def test_generic_cmd_verify_persists_board_and_skips_docs_only(tmp_path: Path, monkeypatch) -> None:
