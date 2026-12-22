@@ -6,8 +6,10 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -422,6 +424,7 @@ def run_dotnet_verify(
     worktree: Path,
     base_override: str | None = None,
     no_baseline: bool = False,
+    vitest_workers: str | None = None,
     timeout: int = 900,
     project_slug: str | None = None,
 ) -> dict[str, Any]:
@@ -442,6 +445,7 @@ def run_dotnet_verify(
 
     frontend_dir = str(verify_cfg.get("frontend_dir") or "").strip("/")
     frontend_commands = [str(c).strip() for c in (verify_cfg.get("frontend_commands") or []) if str(c).strip()]
+    eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "50%")
 
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
@@ -658,6 +662,8 @@ def run_dotnet_verify(
                                 )
 
         if run_frontend:
+            if frontend_dir:
+                _prepare_frontend_node_modules(store.root / frontend_dir, wt / frontend_dir, log_file=verify_log)
             atomic_write_text(
                 verify_path,
                 _render_dotnet_verify_md(
@@ -677,19 +683,20 @@ def run_dotnet_verify(
                 ),
             )
             for cmd in frontend_commands:
-                f_proc = run_cmd(cmd, wt, timeout=timeout, log_file=verify_log, shell=True)
+                run_cmd_str = _inject_vitest_workers(cmd, eff_vitest_workers)
+                f_proc = run_cmd(run_cmd_str, wt, timeout=timeout, log_file=verify_log, shell=True)
                 frontend_results.append(
                     {
-                        "command": cmd,
+                        "command": run_cmd_str,
                         "exit_code": f_proc.returncode,
                         "timed_out": f_proc.timed_out,
                         "output": f_proc.stdout.strip()[-2000:] if (f_proc.returncode != 0 or f_proc.timed_out) else "",
                     }
                 )
                 if f_proc.timed_out:
-                    errors.append(f"`{cmd}` timed out after {timeout}s")
+                    errors.append(f"`{run_cmd_str}` timed out after {timeout}s")
                 elif f_proc.returncode != 0:
-                    errors.append(f"`{cmd}` exited {f_proc.returncode}")
+                    errors.append(f"`{run_cmd_str}` exited {f_proc.returncode}")
 
     elapsed = int(time.monotonic() - started)
     status = "PASS" if (not errors and not regressions) else "FAIL"
@@ -727,10 +734,86 @@ def run_dotnet_verify(
     return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
 
 
+FRONTEND_LOCKFILES = (
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+)
+
+
 def _files_identical(p1: Path, p2: Path) -> bool:
     if not p1.exists() or not p2.exists():
         return False
     return p1.read_bytes() == p2.read_bytes()
+
+
+def _lockfiles_match(root_fe: Path, wt_fe: Path) -> bool:
+    matched = False
+    for name in FRONTEND_LOCKFILES:
+        r_lock = root_fe / name
+        w_lock = wt_fe / name
+        if r_lock.exists() or w_lock.exists():
+            if not _files_identical(r_lock, w_lock):
+                return False
+            matched = True
+    return matched
+
+
+def _prepare_frontend_node_modules(
+    root_fe: Path,
+    wt_fe: Path,
+    log_file: Path | None = None,
+) -> str | None:
+    """Populate a worktree's frontend/node_modules from the main checkout when lockfiles match.
+
+    Prefers copy-on-write directory clones (`cp -cR` on macOS APFS, `cp --reflink=always -a` on
+    Linux) so tools that check `isDirectory()` (such as Docker allowlist checks) see a real
+    directory rather than a symlink, falling back to a symlink when cloning is unavailable.
+    Never installs or downloads packages.
+    """
+    root_nm = root_fe / "node_modules"
+    wt_nm = wt_fe / "node_modules"
+    if not wt_fe.exists() or wt_nm.exists() or wt_nm.is_symlink() or not root_nm.exists():
+        return None
+    if not _lockfiles_match(root_fe, wt_fe):
+        return None
+
+    mode: str | None = None
+    if sys.platform == "darwin":
+        proc = subprocess.run(["cp", "-cR", str(root_nm), str(wt_nm)], capture_output=True, text=True)
+        if proc.returncode == 0:
+            mode = "cloned"
+        elif wt_nm.exists() and not wt_nm.is_symlink():
+            shutil.rmtree(wt_nm, ignore_errors=True)
+    elif sys.platform.startswith("linux"):
+        proc = subprocess.run(["cp", "--reflink=always", "-a", str(root_nm), str(wt_nm)], capture_output=True, text=True)
+        if proc.returncode == 0:
+            mode = "cloned"
+        elif wt_nm.exists() and not wt_nm.is_symlink():
+            shutil.rmtree(wt_nm, ignore_errors=True)
+
+    if mode is None:
+        try:
+            os.symlink(root_nm, wt_nm)
+            mode = "symlinked"
+        except OSError:
+            return None
+
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"\n=== [{utc_now_iso()}] prepared {wt_nm} ({mode} from {root_nm}) ===\n")
+    return mode
+
+
+def _inject_vitest_workers(cmd: str, vitest_workers: str | None) -> str:
+    if not vitest_workers or not str(vitest_workers).strip():
+        return cmd
+    if re.search(r"\bvitest\b", cmd) and "--maxWorkers" not in cmd:
+        return f"{cmd} --maxWorkers {str(vitest_workers).strip()}"
+    return cmd
 
 
 def _detect_py_ts_components(changed_files: list[str], configured: list[str] | None = None) -> list[str]:
@@ -749,7 +832,7 @@ def _build_pytest_cmd(junit_out: Path, pytest_workers: str | None = None) -> lis
 
 def _build_vitest_cmd(
     json_out: Path,
-    vitest_workers: str | None = "4",
+    vitest_workers: str | None = "50%",
     targets: list[str] | None = None,
 ) -> list[str]:
     cmd = ["npx", "vitest", "run"]
@@ -766,7 +849,7 @@ def _run_py_ts_component_suite(
     comp_dir: Path,
     tmp_dir: Path,
     pytest_workers: str | None = None,
-    vitest_workers: str | None = "4",
+    vitest_workers: str | None = "50%",
     timeout: int = 900,
     log_file: Path | None = None,
 ) -> dict[str, Any]:
@@ -849,7 +932,7 @@ def _baseline_recheck_py_ts(
     worktree_root: Path,
     new_ids: list[str],
     tmp_dir: Path,
-    vitest_workers: str | None = "4",
+    vitest_workers: str | None = "50%",
     timeout: int = 900,
     log_file: Path | None = None,
 ) -> tuple[list[str], list[str]]:
@@ -993,7 +1076,7 @@ def run_python_ts_verify(
     verify_cfg = policy.get("verify") or {}
     base = base_override or policy["base_branch"]
     configured_components = [str(c).strip() for c in (verify_cfg.get("components") or []) if str(c).strip()] or None
-    eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "4")
+    eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "50%")
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
 
@@ -1143,6 +1226,9 @@ def run_python_ts_verify(
                         in_progress_note=note,
                     ),
                 )
+
+        if "frontend" in runnable:
+            _prepare_frontend_node_modules(store.root / "frontend", wt / "frontend", log_file=verify_log)
 
         if len(runnable) <= 1:
             for comp in runnable:

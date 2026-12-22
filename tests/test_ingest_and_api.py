@@ -133,6 +133,22 @@ def test_guard_noops_outside_factory_and_blocks_inside(tmp_path: Path) -> None:
     )
     assert code_push == 2
 
+    # Pushing main/dev in an unrelated non-factory repo via -C is allowed even when cwd is a factory repo
+    (outside / ".git").mkdir()
+    code_other_push, _ = evaluate_payload(
+        {"tool_name": "Bash", "cwd": str(inside), "tool_input": {"command": f"git -C {outside} push origin main"}}
+    )
+    assert code_other_push == 0
+
+    # Pushing dev/main from a factory worktree via -C is still blocked
+    wt = inside / ".worktrees" / "001-job"
+    wt.mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: ../../.git/worktrees/001-job\n", encoding="utf-8")
+    code_wt_push, _ = evaluate_payload(
+        {"tool_name": "Bash", "cwd": str(inside), "tool_input": {"command": f"git -C {wt} push origin dev"}}
+    )
+    assert code_wt_push == 2
+
     code_board, _ = evaluate_payload(
         {"tool_name": "Write", "cwd": str(inside), "tool_input": {"file_path": str(inside / "factory" / "board.json")}}
     )

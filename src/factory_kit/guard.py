@@ -123,7 +123,41 @@ def _has_factory_context(cwd: str | None, norm_path: str, cmd: str) -> bool:
     return False
 
 
-def _check_bash(cmd: str) -> str | None:
+def _repo_has_factory(target: Path) -> bool:
+    try:
+        cur = target.expanduser().resolve()
+    except OSError:
+        cur = target
+    norm = f"/{str(cur).replace(os.sep, '/').lstrip('/')}"
+    in_worktree = "/.worktrees/" in norm
+    for parent in (cur, *cur.parents):
+        if (parent / "factory" / "board.json").exists() or (parent / "factory" / "config.json").exists():
+            return True
+        if not in_worktree and (parent / ".git").exists():
+            break
+    return False
+
+
+def _extract_git_c_dir(tokens: list[str], push_idx: int, cwd: str | None) -> Path | None:
+    target: Path | None = None
+    i = 0
+    while i < push_idx:
+        tok = tokens[i]
+        if tok == "-C" and i + 1 < push_idx:
+            raw = tokens[i + 1]
+            p = Path(raw).expanduser()
+            target = (Path(cwd) / p) if (not p.is_absolute() and cwd) else p
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            raw = tok[2:]
+            p = Path(raw).expanduser()
+            target = (Path(cwd) / p) if (not p.is_absolute() and cwd) else p
+        i += 1
+    return target
+
+
+def _check_bash(cmd: str, cwd: str | None = None) -> str | None:
     if not cmd:
         return None
 
@@ -137,6 +171,9 @@ def _check_bash(cmd: str) -> str | None:
                 tokens = segment.split()
             if "push" in tokens:
                 push_idx = tokens.index("push")
+                target_dir = _extract_git_c_dir(tokens, push_idx, cwd) or (Path(cwd) if cwd else None)
+                if target_dir is not None and not _repo_has_factory(target_dir):
+                    continue
                 tail = [t for t in tokens[push_idx + 1 :] if not t.startswith("-")]
                 for ref in tail[1:]:
                     target = ref.split(":")[-1]
@@ -217,7 +254,7 @@ def evaluate_payload(payload: dict[str, Any]) -> tuple[int, str | None]:
         return 2, "Reading factory/sessions/ files is forbidden."
 
     if tool_name in SHELL_TOOLS:
-        reason = _check_bash(cmd)
+        reason = _check_bash(cmd, cwd=str(cwd) if cwd else None)
         if reason:
             return 2, reason
 

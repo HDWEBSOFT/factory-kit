@@ -12,6 +12,8 @@ from factory_kit.adapters.forge import apply_pr_sync_state
 from factory_kit.adapters.verify import (
     _build_vitest_cmd,
     _detect_py_ts_components,
+    _inject_vitest_workers,
+    _prepare_frontend_node_modules,
     parse_pytest_results,
     parse_trx_results,
     parse_vitest_json,
@@ -122,6 +124,10 @@ def test_python_ts_component_detection_and_vitest_cmd(tmp_path: Path) -> None:
     )
     assert comps == ["backend", "frontend", "reviews-service"]
 
+    vcmd_default = _build_vitest_cmd(tmp_path / "vitest.json")
+    assert "--maxWorkers" in vcmd_default
+    assert vcmd_default[vcmd_default.index("--maxWorkers") + 1] == "50%"
+
     vcmd = _build_vitest_cmd(tmp_path / "vitest.json", vitest_workers="4")
     assert vcmd == [
         "npx",
@@ -133,6 +139,38 @@ def test_python_ts_component_detection_and_vitest_cmd(tmp_path: Path) -> None:
         "--reporter=json",
         f"--outputFile.json={tmp_path / 'vitest.json'}",
     ]
+
+    assert _inject_vitest_workers("npx vitest run", "50%") == "npx vitest run --maxWorkers 50%"
+    assert _inject_vitest_workers("npx vitest run --maxWorkers 2", "50%") == "npx vitest run --maxWorkers 2"
+    assert _inject_vitest_workers("npm --prefix frontend test", "50%") == "npm --prefix frontend test"
+
+
+def test_prepare_frontend_node_modules_clones_matching_lockfile_and_skips_mismatch(tmp_path: Path) -> None:
+    root_fe = tmp_path / "main" / "frontend"
+    wt_fe = tmp_path / "wt" / "frontend"
+    (root_fe / "node_modules" / "pkg").mkdir(parents=True)
+    (root_fe / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (root_fe / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    wt_fe.mkdir(parents=True)
+
+    # Mismatched/missing lockfile -> does nothing
+    assert _prepare_frontend_node_modules(root_fe, wt_fe) is None
+    assert not (wt_fe / "node_modules").exists()
+
+    (wt_fe / "package-lock.json").write_text('{"lockfileVersion": 2}\n', encoding="utf-8")
+    assert _prepare_frontend_node_modules(root_fe, wt_fe) is None
+    assert not (wt_fe / "node_modules").exists()
+
+    # Matching lockfile -> clones (or symlinks) node_modules
+    (wt_fe / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    log_file = tmp_path / "verify.log"
+    mode = _prepare_frontend_node_modules(root_fe, wt_fe, log_file=log_file)
+    assert mode in ("cloned", "symlinked")
+    assert (wt_fe / "node_modules" / "pkg" / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"
+    assert "prepared" in log_file.read_text(encoding="utf-8")
+
+    # Idempotent when already present
+    assert _prepare_frontend_node_modules(root_fe, wt_fe) is None
 
 
 def test_generic_cmd_verify_persists_board_and_skips_docs_only(tmp_path: Path, monkeypatch) -> None:

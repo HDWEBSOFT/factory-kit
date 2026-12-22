@@ -162,6 +162,22 @@ def test_checks_known_failures_and_cli_transition_warning(tmp_path: Path, monkey
     assert workflow_update_check(tmp_path, j1, "AC1", "verified")["open_remaining"] == 1
     assert workflow_verify_all(tmp_path, j1)["open_remaining"] == 0
 
+    # Sandbox PermissionError on global ~/.factory-kit/config.toml falls back cleanly to local board
+    workflow_add_check(tmp_path, j1, "AC3", "Sandbox check", "Run in sandbox")
+    workflow_add_check(tmp_path, j1, "AC4", "Sandbox check 2", "Run in sandbox")
+
+    def _deny_config(_session):
+        raise PermissionError("Operation not permitted: config.toml")
+
+    monkeypatch.setattr("factory_kit.workflow.sync_projects_from_config", _deny_config)
+    res_one = workflow_update_check(tmp_path, j1, "AC3", "verified")
+    assert res_one["open_remaining"] == 1
+    assert res_one["db_sync_skipped"] is True
+    res_all = workflow_verify_all(tmp_path, j1)
+    assert res_all["verified_count"] == 1
+    assert res_all["open_remaining"] == 0
+    assert res_all["db_sync_skipped"] is True
+
     (tmp_path / "factory" / "known-failures.txt").write_text("SampleApp.Tests.Bar.One\n", encoding="utf-8")
     kf = workflow_check_known_failures(tmp_path, tests=["SampleApp.Tests.Bar.One", "SampleApp.Tests.Bar"])
     assert kf["known"] == ["SampleApp.Tests.Bar.One"]

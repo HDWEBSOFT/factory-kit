@@ -436,15 +436,19 @@ def workflow_add_check(root: Path, job_id: str, ac: str, text: str, how: str) ->
 def workflow_update_check(root: Path, job_id: str, ac: str, status: str, note: str | None = None) -> dict[str, Any]:
     store = _load_store(root)
     store.get_job(job_id)
-    engine = create_db_engine()
-    init_db(engine)
-    with session_scope(engine) as session:
-        sync_projects_from_config(session)
-        proj = session.execute(select(Project).where(Project.root_path == str(store.root))).scalar_one_or_none()
-        if proj is not None:
-            return mutate_repo_check(session, proj, job_id, ac, status, note=note)
+    db_sync_skipped = False
+    try:
+        engine = create_db_engine()
+        init_db(engine)
+        with session_scope(engine) as session:
+            sync_projects_from_config(session)
+            proj = session.execute(select(Project).where(Project.root_path == str(store.root))).scalar_one_or_none()
+            if proj is not None:
+                return mutate_repo_check(session, proj, job_id, ac, status, note=note)
+    except PermissionError:
+        db_sync_skipped = True
 
-    # Fallback when repo is not registered in global config.toml
+    # Fallback when repo is not registered in global config.toml or global home is sandbox-blocked
     today = utc_today_str()
     ac_target = ac.strip()
     found = [False]
@@ -471,19 +475,26 @@ def workflow_update_check(root: Path, job_id: str, ac: str, status: str, note: s
         fh.write(f"{today} {ac_target} {status}{note_suffix}\n")
     store.emit_event(job_id, "check.updated", {"ac": ac_target, "status": status, "note": note or ""})
     open_remaining = sum(1 for c in updated.get("checks", []) if c.get("status") in ("open", "failed"))
-    return {"job_id": job_id, "ac": ac_target, "status": status, "open_remaining": open_remaining}
+    out: dict[str, Any] = {"job_id": job_id, "ac": ac_target, "status": status, "open_remaining": open_remaining}
+    if db_sync_skipped:
+        out["db_sync_skipped"] = True
+    return out
 
 
 def workflow_verify_all(root: Path, job_id: str, note: str | None = None) -> dict[str, Any]:
     store = _load_store(root)
     store.get_job(job_id)
-    engine = create_db_engine()
-    init_db(engine)
-    with session_scope(engine) as session:
-        sync_projects_from_config(session)
-        proj = session.execute(select(Project).where(Project.root_path == str(store.root))).scalar_one_or_none()
-        if proj is not None:
-            return verify_all_repo_checks(session, proj, job_id, note=note)
+    db_sync_skipped = False
+    try:
+        engine = create_db_engine()
+        init_db(engine)
+        with session_scope(engine) as session:
+            sync_projects_from_config(session)
+            proj = session.execute(select(Project).where(Project.root_path == str(store.root))).scalar_one_or_none()
+            if proj is not None:
+                return verify_all_repo_checks(session, proj, job_id, note=note)
+    except PermissionError:
+        db_sync_skipped = True
 
     today = utc_today_str()
     count = [0]
@@ -508,7 +519,10 @@ def workflow_verify_all(root: Path, job_id: str, note: str | None = None) -> dic
             fh.write(f"{today} ALL ({count[0]} checks) verified{note_suffix}\n")
         store.emit_event(job_id, "check.updated", {"ac": "ALL", "status": "verified", "count": count[0], "note": note or ""})
     open_remaining = sum(1 for c in updated.get("checks", []) if c.get("status") in ("open", "failed"))
-    return {"job_id": job_id, "verified_count": count[0], "open_remaining": open_remaining}
+    out: dict[str, Any] = {"job_id": job_id, "verified_count": count[0], "open_remaining": open_remaining}
+    if db_sync_skipped:
+        out["db_sync_skipped"] = True
+    return out
 
 
 def workflow_check_spec_gate(root: Path, job_id: str) -> dict[str, Any]:

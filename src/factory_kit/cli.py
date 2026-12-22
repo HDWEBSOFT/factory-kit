@@ -875,6 +875,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             worktree=worktree,
             base_override=args.base,
             no_baseline=bool(args.no_baseline),
+            vitest_workers=args.vitest_workers,
             timeout=int(args.timeout or verify_cfg.get("timeout") or 900),
             project_slug=detect_project(root)["slug"],
         )

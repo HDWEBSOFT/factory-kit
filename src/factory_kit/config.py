@@ -171,7 +171,7 @@ STACK_PRESETS: dict[str, dict[str, Any]] = {
         "adr_template": "docs/adr/TEMPLATE.md",
         "verify": {
             "kind": "python-ts",
-            "vitest_workers": "4",
+            "vitest_workers": "50%",
             "timeout": 900,
         },
     },
