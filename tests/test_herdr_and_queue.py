@@ -237,6 +237,57 @@ def test_global_verify_queue_serializes_slots(monkeypatch, tmp_path: Path) -> No
     assert final_state["queued"] == []
 
 
+def test_global_verify_queue_hot_reloads_max_concurrent(monkeypatch, tmp_path: Path) -> None:
+    from factory_kit.config import save_global_config
+
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
+    save_global_config({"verify": {"max_concurrent": 1, "queue_poll_ms": 50}, "projects": []})
+
+    first_entered = threading.Event()
+    second_waiting = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+    acquired_slots: dict[str, int | None] = {}
+
+    def worker_one() -> None:
+        with acquire_verify_slot("repo-a", "001-a", tmp_path) as slot:
+            acquired_slots["one"] = slot
+            first_entered.set()
+            assert second_entered.wait(timeout=3.0)
+            release_first.wait(timeout=3.0)
+
+    def worker_two() -> None:
+        assert first_entered.wait(timeout=3.0)
+        with acquire_verify_slot(
+            "repo-b",
+            "002-b",
+            tmp_path,
+            on_wait=lambda _active: second_waiting.set(),
+        ) as slot:
+            acquired_slots["two"] = slot
+            second_entered.set()
+
+    t1 = threading.Thread(target=worker_one)
+    t2 = threading.Thread(target=worker_two)
+    t1.start()
+    t2.start()
+
+    assert second_waiting.wait(timeout=3.0)
+    # Increase max_concurrent while worker_one still holds slot 0
+    save_global_config({"verify": {"max_concurrent": 2, "queue_poll_ms": 50}, "projects": []})
+
+    assert second_entered.wait(timeout=3.0)
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert acquired_slots == {"one": 0, "two": 1}
+    final_state = get_verify_queue_state()
+    assert final_state["max_concurrent"] == 2
+    assert final_state["active"] == []
+    assert final_state["queued"] == []
+
+
 def test_herdr_companion_mod_install_status_and_uninstall(monkeypatch, tmp_path: Path) -> None:
     from factory_kit import herdr_mod
 

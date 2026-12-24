@@ -34,7 +34,6 @@ dev = [
 packages = ["src/factory_kit"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"src/factory_kit/templates" = "factory_kit/templates"
 "web/dist" = "factory_kit/web_dist"
 
 [tool.pytest.ini_options]

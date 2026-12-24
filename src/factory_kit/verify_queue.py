@@ -69,7 +69,10 @@ def _mutate_state(slots_dir: Path, fn: Callable[[dict[str, Any]], dict[str, Any]
 
 
 def get_verify_queue_state() -> dict[str, Any]:
-    cfg = get_verify_queue_config()
+    try:
+        cfg = get_verify_queue_config()
+    except Exception:
+        cfg = {}
     max_concurrent = max(1, int(cfg.get("max_concurrent") or 1))
     slots_dir = get_verify_slots_dir()
     state_path = slots_dir / "state.json"
@@ -101,9 +104,24 @@ def acquire_verify_slot(
     Falls back cleanly (yielding None) if ~/.factory-kit/verify-slots is not writable
     in a restricted sandbox environment.
     """
-    cfg = get_verify_queue_config()
-    slots_count = max(1, int(max_concurrent if max_concurrent is not None else (cfg.get("max_concurrent") or 1)))
-    poll_s = max(0.05, int(poll_ms if poll_ms is not None else (cfg.get("queue_poll_ms") or 1000)) / 1000.0)
+    def _resolve_limits(prev_slots: int = 1, prev_poll_s: float = 1.0) -> tuple[int, float]:
+        if max_concurrent is not None and poll_ms is not None:
+            return max(1, int(max_concurrent)), max(0.05, int(poll_ms) / 1000.0)
+        try:
+            cfg = get_verify_queue_config()
+        except Exception:
+            return prev_slots, prev_poll_s
+        resolved_slots = max(
+            1,
+            int(max_concurrent if max_concurrent is not None else (cfg.get("max_concurrent") or 1)),
+        )
+        resolved_poll_s = max(
+            0.05,
+            int(poll_ms if poll_ms is not None else (cfg.get("queue_poll_ms") or 1000)) / 1000.0,
+        )
+        return resolved_slots, resolved_poll_s
+
+    slots_count, poll_s = _resolve_limits()
     slots_dir = get_verify_slots_dir()
     token = secrets.token_hex(6)
     pid = os.getpid()
@@ -123,6 +141,7 @@ def acquire_verify_slot(
 
     try:
         while True:
+            slots_count, poll_s = _resolve_limits(slots_count, poll_s)
             for idx in range(slots_count):
                 slot_path = slots_dir / f"slot-{idx}.lock"
                 fh = slot_path.open("a+", encoding="utf-8")
