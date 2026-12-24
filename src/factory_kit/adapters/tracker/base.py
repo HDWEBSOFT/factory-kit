@@ -137,6 +137,7 @@ class TrackerAdapter(abc.ABC):
 
     provider: str = "none"
     supports_html_comments: bool = True
+    uses_managed_updates: bool = False
 
     @abc.abstractmethod
     def inspect_target(self) -> TrackerListInfo:

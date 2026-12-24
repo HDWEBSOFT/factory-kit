@@ -79,7 +79,11 @@ DEFAULT_TRACKER_CONFIG: dict[str, Any] = {
     "enabled": False,
     "workspace_id": "",
     "list_id": "",
-    "token_env": "CLICKUP_API_TOKEN",
+    "board_id": "",
+    "group_id": "",
+    "status_column_id": "",
+    "subitem_status_column_id": "",
+    "token_env": "",
     "token_file": "",
     "sync_mode": "auto",
     "sync_on": ["spec-review", "pr-open", "merged"],
@@ -618,6 +622,10 @@ def resolve_tracker_token(
         file_val = _read_token_from_env_file(tf_path, token_env)
         if file_val:
             return file_val
+        if fallback_env and fallback_env != token_env:
+            file_val = _read_token_from_env_file(tf_path, fallback_env)
+            if file_val:
+                return file_val
 
     creds_path = get_credentials_path()
     if not creds_path.exists():

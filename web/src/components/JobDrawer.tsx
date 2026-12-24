@@ -543,7 +543,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                           type="text"
                           value={linkTaskId}
                           onChange={(e) => setLinkTaskId(e.target.value)}
-                          placeholder="Existing ClickUp task ID (e.g. 86a1b2c3d)"
+                          placeholder="Existing task/item ID (e.g. ClickUp or Monday item ID)"
                           className="flex-1 rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
                         />
                         <button

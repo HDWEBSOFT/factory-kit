@@ -13,6 +13,7 @@ This project is inspired by **[Build a Better Software Factory with Claude Code]
 - **Shared agent templates & PreToolUse guardrails:** Installs `/factory` skills, specialized subagents (`spec-writer`, `builder`, `principal`, `security`, `uiux`, `e2e`), and deterministic PreToolUse guardrails for **Claude Code** (`~/.claude`) and **Antigravity** (`~/.gemini/config/plugins/factory-kit`).
 - **Deterministic workflow & verification gates:** Spec gate, round-based review planning, deterministic risk gate, known-failure matching, singleton app lock, and manual acceptance-check tracking (`verify-check`, `fail-check`, `verify-all`).
 - **Cross-repo Global Verify Queue:** Serializes heavy test/build runs across repositories using `fcntl.flock` slots (`max_concurrent = 1` by default; bypassable per run with `--no-queue`) to avoid CPU/RAM saturation.
+- **Persistent job artifacts & Ticket Tracker Sync (ClickUp, monday.com):** Persists text/log artifacts (`spec.md`, `build.md`, reviews, verify logs) in SQLite/PostgreSQL with disk-first / DB-fallback serving, and syncs ADRs + per-slice specs to ClickUp or monday.com with zero LLM token usage (supports `auto` and `manual` sync modes).
 - **Always-on background daemon (macOS `launchd`):** Run the dashboard continuously at `http://127.0.0.1:8787` with `factory-kit daemon install` and open it anytime via `factory-kit open`.
 - **Optional Herdr integration (`hc` + `herdr-app`) & native Companion Mod:**
   - Automatically detects `herdr-core` (`hc`) + `herdr-app` (with legacy `herdr` fallback) to bind jobs to live agent terminals, stream output, send audited quick keys/prompts, focus panes, and deliver stage notifications.
@@ -154,52 +155,82 @@ base_branch = "origin/dev"
 | `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
 | `factory-kit verify <job_id> --worktree <path>` | Run stack-aware verification through the cross-repo Global Verify Queue |
 | `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod\|snippet>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
-| `factory-kit tracker <status\|discover\|inspect\|sync\|link\|link-adr>` | Sync ADRs and job specs with external ticket trackers (ClickUp v1) |
+| `factory-kit tracker <status\|discover\|inspect\|sync\|link\|link-adr>` | Sync ADRs and job specs with external ticket trackers (ClickUp, Monday) |
 
-## Ticket Tracker Sync (ClickUp)
+## Ticket Tracker Sync (ClickUp & Monday.com)
 
-Projects can sync ADRs and per-job specs into ClickUp (adapter-based so Linear/Jira/Monday can be added later):
+Projects can sync ADRs and per-job specs into **ClickUp** or **monday.com** (adapter-based so Linear/Jira can be added later):
 
-- **Multi-slice idea with ADR (`m > 1`)**: creates 1 parent ClickUp Task for the ADR (with a live slice progress table) and 1 Subtask per slice with `spec.md` and manual checks.
-- **Single-slice idea with ADR (`1/1`)**: collapses into 1 combined Task containing both the ADR and `spec.md` (`collapse_single_slice: true` by default).
-- **Standalone job**: creates 1 top-level Task with `spec.md`.
-- **Safe in-place updates**: wraps synced content inside a managed block (`<!-- factory-kit:begin -->` + ClickUp-safe Markdown sentinels) so PM-authored text on linked tasks is preserved.
+- **Multi-slice idea with ADR (`m > 1`)**: creates 1 parent Task/Item for the ADR (with a live slice progress table) and 1 Subtask/Subitem per slice with `spec.md` and manual checks.
+- **Single-slice idea with ADR (`1/1`)**: collapses into 1 combined Task/Item containing both the ADR and `spec.md` (`collapse_single_slice: true` by default).
+- **Standalone job**: creates 1 top-level Task/Item with `spec.md`.
+- **Safe in-place updates**: ClickUp updates a managed section inside `markdown_description`; monday.com creates and updates a dedicated HTML Item Update in-place (`edit_update`), leaving PM-authored updates untouched.
+- **Zero LLM tokens & flexible trigger modes**: Runs purely as deterministic Python HTTP/GraphQL calls (`httpx`) with SHA-256 content-hash deduplication. Set `"sync_mode": "auto"` to sync automatically on configured `sync_on` transitions (non-blocking, never breaks builds/PRs), or `"sync_mode": "manual"` to sync only via CLI or Dashboard/Herdr Mod buttons.
 
 Add a `"tracker"` section to the repo's `factory/config.json` (never put API tokens in `factory/config.json`):
 
+**ClickUp example:**
 ```json
 "tracker": {
   "provider": "clickup",
   "enabled": true,
+  "workspace_id": "<optional-workspace-id>",
   "list_id": "<your-clickup-list-id>",
   "token_env": "CLICKUP_API_TOKEN",
+  "token_file": "backend/.env",
   "sync_mode": "auto",
   "sync_on": ["spec-review", "pr-open", "merged"],
   "collapse_single_slice": true,
   "tags": ["factory-kit"],
   "stage_map": {
-    "spec": "to do",
-    "spec-review": "in review",
+    "spec": "backlog",
+    "spec-review": "ready",
     "build": "in progress",
-    "pr-open": "pr open",
-    "merged": "complete"
+    "pr-open": "review",
+    "merged": "in qa"
   }
 }
 ```
 
-Set `CLICKUP_API_TOKEN` in your shell environment or store it in `~/.factory-kit/credentials.toml` (`chmod 600`):
+**monday.com example:**
+```json
+"tracker": {
+  "provider": "monday",
+  "enabled": true,
+  "board_id": "<your-monday-board-id>",
+  "group_id": "topics",
+  "status_column_id": "status",
+  "token_env": "MONDAY_API_TOKEN",
+  "sync_mode": "auto",
+  "sync_on": ["spec-review", "pr-open", "merged"],
+  "collapse_single_slice": true,
+  "stage_map": {
+    "spec": "Backlog",
+    "spec-review": "Ready",
+    "build": "Working on it",
+    "pr-open": "In Review",
+    "merged": "Done"
+  }
+}
+```
+
+Set `CLICKUP_API_TOKEN` / `MONDAY_API_TOKEN` in your shell environment, point `token_file` to a local `.env`, or store tokens in `~/.factory-kit/credentials.toml` (`chmod 600`):
 
 ```toml
 [tracker.clickup]
 token = "pk_..."
+
+[tracker.monday]
+token = "eyJ..."
 ```
 
-Then inspect valid list statuses, preview with `--dry-run`, and sync:
+Then discover boards/lists, inspect valid statuses, preview with `--dry-run`, and sync:
 
 ```bash
-factory-kit tracker inspect --project hdxhome
-factory-kit tracker sync --project hdxhome --active-only --dry-run
-factory-kit tracker sync --project hdxhome --job 031-job-status-locking
+factory-kit tracker discover --project <slug>
+factory-kit tracker inspect --project <slug>
+factory-kit tracker sync --project <slug> --active-only --dry-run
+factory-kit tracker sync --project <slug> --job <job-id>
 ```
 
 ## Development & Testing
@@ -216,3 +247,4 @@ npm --prefix web run build
 ## Architecture
 
 - [Always-On Daemon, Herdr Bridge, Global Verify Queue, and Companion Mod](docs/architecture-daemon-herdr-bridge.md)
+- [Agent Guide & Tracker Adapter Conventions](AGENTS.md)

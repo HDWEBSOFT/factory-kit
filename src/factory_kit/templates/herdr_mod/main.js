@@ -1148,7 +1148,11 @@ export default class FactoryKitCompanion extends View {
                   this.actionButton(
                     t,
                     "fk-open-tracker",
-                    job.tracker?.provider === "clickup" ? "↗ ClickUp" : `↗ ${job.tracker?.provider || "Ticket"}`,
+                    job.tracker?.provider === "clickup"
+                      ? "↗ ClickUp"
+                      : job.tracker?.provider === "monday"
+                        ? "↗ Monday"
+                        : `↗ ${job.tracker?.provider || "Ticket"}`,
                     (_e, cx) => this.openExternalUrl(job.tracker.url, cx),
                   ),
                 ),

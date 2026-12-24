@@ -1382,13 +1382,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sy.add_argument("--mark-merged")
     p_sy.add_argument("--pr")
 
-    p_tr_cmd = sub.add_parser("tracker", help="Sync ADR tasks and slice specs with external ticket tracker (ClickUp)")
+    p_tr_cmd = sub.add_parser("tracker", help="Sync ADR tasks and slice specs with external ticket trackers (ClickUp, Monday)")
     tr_sub = p_tr_cmd.add_subparsers(dest="tracker_action", required=True)
 
     p_tr_st = tr_sub.add_parser("status", help="Show tracker configuration and link counts for a project")
     p_tr_st.add_argument("--project")
 
-    p_tr_di = tr_sub.add_parser("discover", help="Read-only discovery of remote ClickUp lists and statuses")
+    p_tr_di = tr_sub.add_parser("discover", help="Read-only discovery of remote tracker lists/boards and statuses")
     p_tr_di.add_argument("--project")
     p_tr_di.add_argument("--workspace-id")
 

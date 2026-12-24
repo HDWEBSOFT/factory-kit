@@ -512,7 +512,11 @@ def _sync_single_entity(
                 )
                 action = "recreated"
             else:
-                merged_md = merge_managed_block(remote.markdown_description, managed_block)
+                merged_md = (
+                    managed_block + "\n"
+                    if adapter.uses_managed_updates
+                    else merge_managed_block(remote.markdown_description, managed_block)
+                )
                 # Preserve custom PM-authored title if the remote task was manually linked
                 effective_name = name
                 if remote.name.strip() and not _looks_like_factory_title(remote.name) and existing.last_synced_sha is None:
@@ -619,7 +623,8 @@ def get_project_tracker_status(session: Session, project: Project) -> dict[str, 
         "provider": cfg["provider"],
         "enabled": bool(cfg.get("enabled", False)),
         "workspace_id": str(cfg.get("workspace_id") or ""),
-        "list_id": str(cfg.get("list_id") or ""),
+        "list_id": str(cfg.get("board_id") or cfg.get("list_id") or ""),
+        "board_id": str(cfg.get("board_id") or cfg.get("list_id") or ""),
         "sync_mode": str(cfg.get("sync_mode") or "auto"),
         "sync_on": list(cfg.get("sync_on") or []),
         "collapse_single_slice": bool(cfg.get("collapse_single_slice", True)),
@@ -832,7 +837,9 @@ def sync_project_tracker(
     collapse_single = bool(cfg.get("collapse_single_slice", True))
     sync_spec = bool(cfg.get("sync_spec", True))
     sync_adr = bool(cfg.get("sync_adr", True))
-    include_html_comments = adapter.supports_html_comments if adapter is not None else (provider != "clickup")
+    include_html_comments = (
+        adapter.supports_html_comments if adapter is not None else (provider not in ("clickup", "monday"))
+    )
     base_tags = [str(t).strip() for t in (cfg.get("tags") or []) if str(t).strip()]
     stage_map = cfg.get("stage_map") if isinstance(cfg.get("stage_map"), dict) else {}
     adr_stage_map = cfg.get("adr_stage_map") if isinstance(cfg.get("adr_stage_map"), dict) else {}
