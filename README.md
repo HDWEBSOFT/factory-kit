@@ -37,3 +37,8 @@ factory-kit open
 # Optional: print Herdr sidebar config snippet ($factory_job / $factory_stage)
 factory-kit herdr snippet
 ```
+
+## Architecture
+
+- [Always-On Daemon, Herdr Bridge, and Global Verify Queue](docs/architecture-daemon-herdr-bridge.md)
+
