@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye } from 'lucide-react';
 import { api, useBoardStream } from './api/client';
 import { AnalyticsView } from './components/AnalyticsView';
+import { BacklogView } from './components/BacklogView';
 import { BoardView } from './components/BoardView';
 import { ChecksView } from './components/ChecksView';
 import { Header, type TabKey } from './components/Header';
@@ -118,6 +119,12 @@ export const App: React.FC = () => {
     enabled: !allHidden,
   });
 
+  const backlogQuery = useQuery({
+    queryKey: ['backlog', effectiveProject, effectiveExclude],
+    queryFn: () => api.getBacklog({ project: effectiveProject, exclude: effectiveExclude }),
+    enabled: !allHidden,
+  });
+
   const statsQuery = useQuery({
     queryKey: ['stats', effectiveProject, effectiveExclude],
     queryFn: () => api.getStats(effectiveProject, effectiveExclude),
@@ -168,6 +175,21 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const openJobById = useCallback(
+    (project: string, jobId: string, target: { tab: DrawerTab; artifact?: string } | null = null) => {
+      setDrawerTarget(target);
+      const existing = jobs.find((j) => j.project === project && j.id === jobId);
+      if (existing) {
+        setSelectedJob(existing);
+      } else {
+        void api.getJobDetail(project, jobId).then((detail) => {
+          setSelectedJob(detail);
+        });
+      }
+    },
+    [jobs],
+  );
+
   const handleSelectSearchHit = useCallback(
     (hit: SearchHit) => {
       const targetTab: DrawerTab =
@@ -180,17 +202,9 @@ export const App: React.FC = () => {
               : hit.rel_path.startsWith('round-') && hit.rel_path.endsWith('.md')
                 ? 'reviews'
                 : 'artifacts';
-      setDrawerTarget({ tab: targetTab, artifact: hit.rel_path });
-      const existing = jobs.find((j) => j.project === hit.project && j.id === hit.job_id);
-      if (existing) {
-        setSelectedJob(existing);
-      } else {
-        void api.getJobDetail(hit.project, hit.job_id).then((detail) => {
-          setSelectedJob(detail);
-        });
-      }
+      openJobById(hit.project, hit.job_id, { tab: targetTab, artifact: hit.rel_path });
     },
-    [jobs],
+    [openJobById],
   );
 
   return (
@@ -205,6 +219,7 @@ export const App: React.FC = () => {
         onSelectProject={setSelectedProject}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
+        openBacklogCount={allHidden ? 0 : (backlogQuery.data?.counts.open ?? 0)}
         openChecksCount={checks.length}
         connected={connected}
         syncing={syncMut.isPending}
@@ -245,6 +260,14 @@ export const App: React.FC = () => {
                 }}
                 herdrAgents={herdrStatusQuery.data?.agents ?? []}
                 verifyQueue={verifyQueueQuery.data}
+              />
+            )}
+            {activeTab === 'backlog' && (
+              <BacklogView
+                backlog={backlogQuery.data}
+                loading={backlogQuery.isLoading}
+                herdrStatus={herdrStatusQuery.data}
+                onOpenJob={openJobById}
               />
             )}
             {activeTab === 'checks' && <ChecksView checks={checks} />}

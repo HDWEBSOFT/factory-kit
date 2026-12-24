@@ -35,6 +35,7 @@ from factory_kit.adapters.herdr import (
     send_prompt,
 )
 from factory_kit.adapters.tracker.base import TrackerError
+from factory_kit.backlog import collect_backlog, read_idea_document
 from factory_kit.config import load_tracker_config, utc_now_iso
 from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project, TrackerLink
 from factory_kit.db.session import create_db_engine, init_db, make_session_factory
@@ -67,6 +68,12 @@ class AgentBindBody(BaseModel):
 
 
 class AgentPromptBody(BaseModel):
+    text: str
+    force: bool = False
+
+
+class ProjectAgentPromptBody(BaseModel):
+    pane_id: str
     text: str
     force: bool = False
 
@@ -505,6 +512,58 @@ def create_app(
                 exclude=_parse_csv_slugs(exclude),
                 limit=limit,
             )
+
+    @app.get("/api/backlog")
+    def api_backlog(
+        project: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
+        status: str = Query(default="all"),
+        q: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        with session_factory() as session:
+            return collect_backlog(
+                session,
+                project=project,
+                exclude=_parse_csv_slugs(exclude),
+                status=status,
+                q=q,
+            )
+
+    @app.get("/api/projects/{slug}/ideas/{rel_path:path}")
+    def api_project_idea(slug: str, rel_path: str) -> dict[str, Any]:
+        clean_rel = _validate_artifact_rel_path(rel_path)
+        if not (clean_rel.startswith("ideas/") and clean_rel.lower().endswith(".md")):
+            raise HTTPException(status_code=403, detail="Only markdown files under factory/ideas/ are accessible")
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
+            root = Path(proj.root_path)
+        doc = read_idea_document(root, clean_rel)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Idea/ADR document not found")
+        return {"project": slug, **doc}
+
+    @app.post("/api/projects/{slug}/agent/prompt")
+    def api_project_agent_prompt(
+        slug: str,
+        body: ProjectAgentPromptBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
+        pane_id = body.pane_id.strip()
+        if not pane_id:
+            raise HTTPException(status_code=400, detail="pane_id is required")
+        try:
+            res = send_prompt(pane_id, body.text, force=body.force)
+        except HerdrError as exc:
+            raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+        broadcast("runtime.updated", {"project": slug, "pane_id": pane_id})
+        return res
 
     @app.get("/api/projects/{slug}/tracker/inspect")
     def api_tracker_inspect(slug: str) -> dict[str, Any]:

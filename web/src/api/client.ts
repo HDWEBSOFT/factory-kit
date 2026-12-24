@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type {
+  BacklogResponse,
   HerdrStatusResponse,
+  IdeaDocumentResponse,
   JobAgentResponse,
   JobCheckItem,
   JobDetail,
@@ -167,6 +169,27 @@ export const api = {
     if (params.limit) sp.set('limit', String(params.limit));
     return fetchJson<SearchResponse>(`/api/search?${sp.toString()}`);
   },
+  getBacklog: (params: { project?: string; exclude?: string[]; status?: string; q?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.project && params.project !== 'all') sp.set('project', params.project);
+    if (params.exclude && params.exclude.length > 0) sp.set('exclude', params.exclude.join(','));
+    if (params.status && params.status !== 'all') sp.set('status', params.status);
+    if (params.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return fetchJson<BacklogResponse>(qs ? `/api/backlog?${qs}` : '/api/backlog');
+  },
+  getIdeaDocument: (project: string, relPath: string) =>
+    fetchJson<IdeaDocumentResponse>(
+      `/api/projects/${encodeURIComponent(project)}/ideas/${relPath
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/')}`,
+    ),
+  promptProjectAgent: (project: string, paneId: string, text: string, force = false) =>
+    postAuthedJson<{ ok: boolean; pane_id: string; status_before: string }>(
+      `/api/projects/${encodeURIComponent(project)}/agent/prompt`,
+      { pane_id: paneId, text, force },
+    ),
 };
 
 export function useBoardStream(): boolean {

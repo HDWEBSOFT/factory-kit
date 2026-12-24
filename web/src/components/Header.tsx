@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon, Eye, EyeOff, Check, Terminal, Cpu, Search } from 'lucide-react';
+import { Activity, CheckSquare, BarChart3, ListTodo, RefreshCw, Sun, Moon, Eye, EyeOff, Check, Terminal, Cpu, Search } from 'lucide-react';
 import type { HerdrStatusResponse, ProjectSummary, VerifyQueueState } from '../types';
 import type { ThemeMode } from '../App';
 
-export type TabKey = 'board' | 'checks' | 'analytics';
+export type TabKey = 'board' | 'backlog' | 'checks' | 'analytics';
 
 interface HeaderProps {
   allProjects: ProjectSummary[];
@@ -15,6 +15,7 @@ interface HeaderProps {
   onSelectProject: (slug: string) => void;
   activeTab: TabKey;
   onSelectTab: (tab: TabKey) => void;
+  openBacklogCount: number;
   openChecksCount: number;
   connected: boolean;
   syncing: boolean;
@@ -36,6 +37,7 @@ export const Header: React.FC<HeaderProps> = ({
   onSelectProject,
   activeTab,
   onSelectTab,
+  openBacklogCount,
   openChecksCount,
   connected,
   syncing,
@@ -298,6 +300,22 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Activity className="h-3.5 w-3.5" />
               Board
+            </button>
+            <button
+              onClick={() => onSelectTab('backlog')}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                activeTab === 'backlog'
+                  ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
+                  : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+              }`}
+            >
+              <ListTodo className="h-3.5 w-3.5" />
+              Backlog
+              {openBacklogCount > 0 && (
+                <span className="tabular-nums rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                  {openBacklogCount}
+                </span>
+              )}
             </button>
             <button
               onClick={() => onSelectTab('checks')}

@@ -220,3 +220,94 @@ export interface SearchResponse {
   total: number;
   results: SearchHit[];
 }
+
+export interface BacklogEvidenceRef {
+  label: string;
+  job_id: string | null;
+  artifact: string | null;
+}
+
+export interface BacklogTicketRef {
+  provider: string;
+  external_id: string;
+  url: string | null;
+}
+
+export interface BacklogBlocker {
+  type: 'slice' | 'job' | string;
+  idea_slug?: string;
+  slice_n?: number;
+  job_id: string | null;
+  stage: string;
+  reason: string;
+}
+
+export interface BacklogItem {
+  id: string;
+  project: string;
+  project_name: string;
+  line: number;
+  done: boolean;
+  status: 'next' | 'ready' | 'blocked' | 'done';
+  is_next: boolean;
+  is_first_open: boolean;
+  text: string;
+  idea_slug: string | null;
+  slice_n: number | null;
+  slice_m: number | null;
+  adr_path: string | null;
+  adr_exists: boolean;
+  job_id: string | null;
+  job_stage: string | null;
+  evidence: BacklogEvidenceRef[];
+  ticket: BacklogTicketRef | null;
+  depends_on_jobs: string[];
+  blockers: BacklogBlocker[];
+}
+
+export interface BacklogIdeaSummary {
+  project: string;
+  project_name: string;
+  slug: string;
+  rel_path: string;
+  title: string;
+  adr_status: string | null;
+  exists: boolean;
+  open_count: number;
+  done_count: number;
+  merged_count: number;
+  total_count: number;
+}
+
+export interface BacklogProjectSummary {
+  slug: string;
+  name: string;
+  root_path: string;
+  backlog_exists: boolean;
+  open_count: number;
+  done_count: number;
+  ready_count: number;
+  blocked_count: number;
+}
+
+export interface BacklogResponse {
+  counts: {
+    open: number;
+    done: number;
+    ready: number;
+    blocked: number;
+    total: number;
+  };
+  projects: BacklogProjectSummary[];
+  ideas: BacklogIdeaSummary[];
+  items: BacklogItem[];
+}
+
+export interface IdeaDocumentResponse {
+  project: string;
+  rel_path: string;
+  title: string;
+  status: string | null;
+  size: number;
+  content: string;
+}
