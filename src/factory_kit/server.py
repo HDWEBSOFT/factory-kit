@@ -34,8 +34,9 @@ from factory_kit.adapters.herdr import (
     send_keys,
     send_prompt,
 )
-from factory_kit.config import utc_now_iso
-from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project
+from factory_kit.adapters.tracker.base import TrackerError
+from factory_kit.config import load_tracker_config, utc_now_iso
+from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project, TrackerLink
 from factory_kit.db.session import create_db_engine, init_db, make_session_factory
 from factory_kit.ingest import (
     ingest_all,
@@ -45,6 +46,12 @@ from factory_kit.ingest import (
     sync_projects_from_config,
     update_repo_job_runtime,
     verify_all_repo_checks,
+)
+from factory_kit.tracker_sync import (
+    get_project_tracker_status,
+    inspect_project_tracker,
+    link_entity_to_tracker,
+    sync_project_tracker,
 )
 from factory_kit.verify_queue import get_verify_queue_state
 
@@ -64,6 +71,20 @@ class AgentPromptBody(BaseModel):
 
 class AgentKeysBody(BaseModel):
     keys: list[str]
+
+
+class TrackerSyncBody(BaseModel):
+    job_id: str | None = None
+    active_only: bool = False
+    dry_run: bool = False
+    force: bool = False
+    recreate: bool = False
+
+
+class TrackerLinkBody(BaseModel):
+    external_id: str
+    url: str | None = None
+    parent_external_id: str | None = None
 
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
@@ -116,7 +137,46 @@ def _resolve_web_dist() -> Path | None:
     return None
 
 
-def _serialize_job(job: Job, project: Project, checks: list[JobCheck] | None = None) -> dict[str, Any]:
+def _serialize_tracker_link(
+    link: TrackerLink | None,
+    raw_tracker_json: str | None,
+    parent_link: TrackerLink | None = None,
+) -> dict[str, Any] | None:
+    if link is not None:
+        return {
+            "provider": link.provider,
+            "external_id": link.external_id,
+            "url": link.external_url,
+            "parent_external_id": link.parent_external_id,
+            "parent_url": parent_link.external_url if parent_link is not None else None,
+            "last_synced_at": link.last_synced_at,
+            "last_error": link.last_error,
+        }
+    if raw_tracker_json:
+        try:
+            parsed = json.loads(raw_tracker_json)
+            if isinstance(parsed, dict) and parsed.get("external_id"):
+                return {
+                    "provider": parsed.get("provider"),
+                    "external_id": parsed.get("external_id"),
+                    "url": parsed.get("url"),
+                    "parent_external_id": parsed.get("parent_external_id"),
+                    "parent_url": parent_link.external_url if parent_link is not None else None,
+                    "last_synced_at": parsed.get("last_synced_at"),
+                    "last_error": None,
+                }
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _serialize_job(
+    job: Job,
+    project: Project,
+    checks: list[JobCheck] | None = None,
+    tracker_link: TrackerLink | None = None,
+    parent_tracker_link: TrackerLink | None = None,
+) -> dict[str, Any]:
     job_checks = checks if checks is not None else list(job.checks)
     open_checks = sum(1 for c in job_checks if c.status in ("open", "failed"))
     return {
@@ -151,6 +211,7 @@ def _serialize_job(job: Job, project: Project, checks: list[JobCheck] | None = N
         "reviews": json.loads(job.reviews_json),
         "history": json.loads(job.history_json),
         "runtime": json.loads(job.runtime_json) if job.runtime_json else None,
+        "tracker": _serialize_tracker_link(tracker_link, job.tracker_json, parent_tracker_link),
         "open_checks": open_checks,
         "total_checks": len(job_checks),
         "started_at": job.started_at,
@@ -332,6 +393,7 @@ def create_app(
                     .scalars()
                     .all()
                 )
+                tcfg = load_tracker_config(Path(p.root_path))
                 out.append(
                     {
                         "slug": p.slug,
@@ -340,6 +402,8 @@ def create_app(
                         "stack": p.stack,
                         "forge": p.forge,
                         "base_branch": p.base_branch,
+                        "tracker_provider": tcfg.get("provider", "none"),
+                        "tracker_enabled": bool(tcfg.get("enabled", False)),
                         "total_jobs": len(jobs),
                         "active_jobs": active_cnt,
                         "needs_human": needs_human_cnt,
@@ -381,6 +445,111 @@ def create_app(
         broadcast("board.updated", {"sync_all": True})
         return {"results": results}
 
+    @app.get("/api/projects/{slug}/tracker/status")
+    def api_tracker_status(slug: str) -> dict[str, Any]:
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
+            return get_project_tracker_status(session, proj)
+
+    @app.get("/api/projects/{slug}/tracker/inspect")
+    def api_tracker_inspect(slug: str) -> dict[str, Any]:
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
+            try:
+                return inspect_project_tracker(proj)
+            except TrackerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+
+    @app.post("/api/projects/{slug}/tracker/sync")
+    def api_project_tracker_sync(slug: str, request: Request, body: TrackerSyncBody | None = None) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        payload = body or TrackerSyncBody()
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
+            try:
+                res = sync_project_tracker(
+                    session,
+                    proj,
+                    job_id=payload.job_id,
+                    active_only=payload.active_only,
+                    dry_run=payload.dry_run,
+                    force=payload.force,
+                    recreate=payload.recreate,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except TrackerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            session.commit()
+        if not payload.dry_run:
+            broadcast("board.updated", {"project": slug, "tracker_sync": True})
+        return res
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/tracker/sync")
+    def api_job_tracker_sync(
+        project_slug: str,
+        job_key: str,
+        request: Request,
+        body: TrackerSyncBody | None = None,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        payload = body or TrackerSyncBody()
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == project_slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{project_slug}' not found")
+            try:
+                res = sync_project_tracker(
+                    session,
+                    proj,
+                    job_id=job_key,
+                    dry_run=payload.dry_run,
+                    force=payload.force,
+                    recreate=payload.recreate,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except TrackerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            session.commit()
+        if not payload.dry_run:
+            broadcast("board.updated", {"project": project_slug, "job_id": job_key, "tracker_sync": True})
+        return res
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/tracker/link")
+    def api_job_tracker_link(
+        project_slug: str,
+        job_key: str,
+        body: TrackerLinkBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == project_slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{project_slug}' not found")
+            try:
+                res = link_entity_to_tracker(
+                    session,
+                    proj,
+                    entity_type="job",
+                    entity_key=job_key,
+                    external_id=body.external_id,
+                    external_url=body.url,
+                    parent_external_id=body.parent_external_id,
+                )
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            session.commit()
+        broadcast("board.updated", {"project": project_slug, "job_id": job_key, "tracker_linked": True})
+        return res
+
     @app.get("/api/jobs")
     def list_jobs(
         project: str | None = Query(default=None),
@@ -409,6 +578,19 @@ def create_app(
                 for c in all_checks:
                     checks_by_job.setdefault(c.job_id, []).append(c)
 
+            proj_ids = list({p.id for _, p in rows})
+            job_links: dict[tuple[int, str], TrackerLink] = {}
+            adr_links: dict[tuple[int, str], TrackerLink] = {}
+            if proj_ids:
+                all_links = (
+                    session.execute(select(TrackerLink).where(TrackerLink.project_id.in_(proj_ids))).scalars().all()
+                )
+                for lnk in all_links:
+                    if lnk.entity_type == "job":
+                        job_links[(lnk.project_id, lnk.entity_key)] = lnk
+                    elif lnk.entity_type == "adr":
+                        adr_links[(lnk.project_id, lnk.entity_key)] = lnk
+
             needle = (q or "").strip().lower()
             out: list[dict[str, Any]] = []
             for j, p in rows:
@@ -416,7 +598,17 @@ def create_app(
                     hay = f"{p.slug} {j.job_key} {j.title} {j.idea_slug or ''} {j.note}".lower()
                     if needle not in hay:
                         continue
-                out.append(_serialize_job(j, p, checks=checks_by_job.get(j.id, [])))
+                t_link = job_links.get((p.id, j.job_key))
+                p_link = adr_links.get((p.id, j.idea_slug)) if j.idea_slug else None
+                out.append(
+                    _serialize_job(
+                        j,
+                        p,
+                        checks=checks_by_job.get(j.id, []),
+                        tracker_link=t_link,
+                        parent_tracker_link=p_link,
+                    )
+                )
             return {"jobs": out, "total": len(out)}
 
     @app.get("/api/jobs/{project_slug}/{job_key}")
@@ -447,7 +639,26 @@ def create_app(
                 .scalars()
                 .all()
             )
-            data = _serialize_job(job, proj, checks=checks)
+            t_link = session.execute(
+                select(TrackerLink).where(
+                    TrackerLink.project_id == proj.id,
+                    TrackerLink.entity_type == "job",
+                    TrackerLink.entity_key == job.job_key,
+                )
+            ).scalar_one_or_none()
+            p_link = (
+                session.execute(
+                    select(TrackerLink).where(
+                        TrackerLink.project_id == proj.id,
+                        TrackerLink.entity_type == "adr",
+                        TrackerLink.entity_key == job.idea_slug,
+                    )
+                ).scalar_one_or_none()
+                if job.idea_slug
+                else None
+            )
+            data = _serialize_job(job, proj, checks=checks, tracker_link=t_link, parent_tracker_link=p_link)
+            data["tracker_config"] = get_project_tracker_status(session, proj)
             data["checks"] = [
                 {
                     "ac": c.ac,

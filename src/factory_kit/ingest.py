@@ -22,7 +22,7 @@ from factory_kit.config import (
     utc_now_iso,
     utc_today_str,
 )
-from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project
+from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project, TrackerLink
 
 ACTIVE_STAGES = ("spec", "build", "review", "approve")
 WAIT_STAGES = ("spec-review", "needs-human", "pr-open")
@@ -298,6 +298,82 @@ def _ingest_job_artifacts(session: Session, project_root: Path, job_row: Job, no
     return upserted
 
 
+def _seed_tracker_link_from_metadata(
+    session: Session,
+    *,
+    project_id: int,
+    entity_type: str,
+    entity_key: str,
+    provider: str,
+    external_id: str,
+    external_url: str | None,
+    parent_external_id: str | None,
+    now: str,
+) -> None:
+    existing = session.execute(
+        select(TrackerLink).where(
+            TrackerLink.project_id == project_id,
+            TrackerLink.entity_type == entity_type,
+            TrackerLink.entity_key == entity_key,
+            TrackerLink.provider == provider,
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        session.add(
+            TrackerLink(
+                project_id=project_id,
+                entity_type=entity_type,
+                entity_key=entity_key,
+                provider=provider,
+                external_id=external_id,
+                external_url=external_url,
+                parent_external_id=parent_external_id,
+                updated_at=now,
+            )
+        )
+    else:
+        if not existing.external_id and external_id:
+            existing.external_id = external_id
+        if external_url and not existing.external_url:
+            existing.external_url = external_url
+        if parent_external_id and not existing.parent_external_id:
+            existing.parent_external_id = parent_external_id
+
+
+def _ingest_tracker_links_file(session: Session, root: Path, project_id: int, now: str) -> None:
+    links_path = root / "factory" / "tracker-links.json"
+    if not links_path.exists():
+        return
+    try:
+        raw = json.loads(links_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(raw, dict):
+        return
+    for entity_type, bucket_key in (("adr", "adrs"), ("job", "jobs")):
+        bucket = raw.get(bucket_key)
+        if not isinstance(bucket, dict):
+            continue
+        for entity_key, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip()
+            ext_id = str(entry.get("external_id") or "").strip()
+            if not provider or not ext_id:
+                continue
+            _seed_tracker_link_from_metadata(
+                session,
+                project_id=project_id,
+                entity_type=entity_type,
+                entity_key=str(entity_key),
+                provider=provider,
+                external_id=ext_id,
+                external_url=str(entry["url"]) if entry.get("url") else None,
+                parent_external_id=str(entry["parent_external_id"]) if entry.get("parent_external_id") else None,
+                now=now,
+            )
+
+
 def ingest_project(session: Session, project: Project) -> dict[str, Any]:
     root = Path(project.root_path)
     factory_dir = root / "factory"
@@ -357,6 +433,8 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
             job_row.history_json = json.dumps(raw_job.get("history") or [])
             runtime_obj = raw_job.get("runtime") if isinstance(raw_job.get("runtime"), dict) else None
             job_row.runtime_json = json.dumps(runtime_obj) if runtime_obj is not None else None
+            tracker_obj = raw_job.get("tracker") if isinstance(raw_job.get("tracker"), dict) else None
+            job_row.tracker_json = json.dumps(tracker_obj) if tracker_obj is not None else None
             job_row.started_at = raw_job.get("started_at")
             job_row.stage_entered_at = raw_job.get("stage_entered_at")
             job_row.updated_at = raw_job.get("updated") or now
@@ -417,7 +495,25 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
                     )
                 )
             artifacts_upserted += _ingest_job_artifacts(session, root, job_row, now)
+            if tracker_obj and tracker_obj.get("provider") and tracker_obj.get("external_id"):
+                _seed_tracker_link_from_metadata(
+                    session,
+                    project_id=project.id,
+                    entity_type="job",
+                    entity_key=job_key,
+                    provider=str(tracker_obj["provider"]),
+                    external_id=str(tracker_obj["external_id"]),
+                    external_url=str(tracker_obj["url"]) if tracker_obj.get("url") else None,
+                    parent_external_id=(
+                        str(tracker_obj["parent_external_id"])
+                        if tracker_obj.get("parent_external_id")
+                        else None
+                    ),
+                    now=now,
+                )
             jobs_upserted += 1
+
+    _ingest_tracker_links_file(session, root, project.id, now)
 
     events_inserted = 0
     if events_path.exists():

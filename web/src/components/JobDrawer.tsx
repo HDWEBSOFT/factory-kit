@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { X, ExternalLink, Check, AlertTriangle } from 'lucide-react';
+import { X, ExternalLink, Check, AlertTriangle, RefreshCw, Link2 } from 'lucide-react';
 import { api, formatDuration } from '../api/client';
 import type { HerdrAgentInfo, JobSummary } from '../types';
 import { AgentPanel } from './AgentPanel';
@@ -58,6 +58,9 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
   const [selectedLogFile, setSelectedLogFile] = useState<string>('verify.log');
   const [liveLogText, setLiveLogText] = useState<string>('');
   const [liveLogMeta, setLiveLogMeta] = useState<{ source?: 'disk' | 'db'; truncated?: boolean }>({});
+  const [showLinkInput, setShowLinkInput] = useState<boolean>(false);
+  const [linkTaskId, setLinkTaskId] = useState<string>('');
+  const [trackerFeedback, setTrackerFeedback] = useState<string | null>(null);
   const [drawerWidth, setDrawerWidth] = useState<number>(loadInitialDrawerWidth);
   const [isResizing, setIsResizing] = useState<boolean>(false);
   const justResizedRef = useRef<boolean>(false);
@@ -122,12 +125,45 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     onSuccess: () => void qc.invalidateQueries(),
   });
 
+  const trackerSyncMut = useMutation({
+    mutationFn: (force: boolean) => api.syncJobTracker(job!.project, job!.id, { force }),
+    onSuccess: (res) => {
+      if (res.error_count > 0 && res.errors[0]) {
+        setTrackerFeedback(`Error: ${res.errors[0].error}`);
+      } else if (res.synced_count > 0) {
+        setTrackerFeedback(`Synced (${res.synced_count} updated)`);
+      } else {
+        setTrackerFeedback('Already up to date');
+      }
+      void qc.invalidateQueries();
+    },
+    onError: (err) => {
+      setTrackerFeedback(err instanceof Error ? err.message : 'Tracker sync failed');
+    },
+  });
+
+  const trackerLinkMut = useMutation({
+    mutationFn: (externalId: string) => api.linkJobTracker(job!.project, job!.id, externalId),
+    onSuccess: (res) => {
+      setShowLinkInput(false);
+      setLinkTaskId('');
+      setTrackerFeedback(`Linked to ${res.external_id}`);
+      void qc.invalidateQueries();
+    },
+    onError: (err) => {
+      setTrackerFeedback(err instanceof Error ? err.message : 'Failed to link task');
+    },
+  });
+
   useEffect(() => {
     setSelectedReview('');
     setSelectedArtifact('');
     setSelectedLogFile('verify.log');
     setLiveLogText('');
     setLiveLogMeta({});
+    setShowLinkInput(false);
+    setLinkTaskId('');
+    setTrackerFeedback(null);
   }, [job?.project, job?.id]);
 
   useEffect(() => {
@@ -427,6 +463,109 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                     >
                       {job.pr} <ExternalLink className="h-3 w-3" />
                     </a>
+                  </div>
+                )}
+                {(detail?.tracker || detail?.tracker_config?.provider !== 'none') && (
+                  <div className="pt-1 border-t border-zinc-200/70 dark:border-zinc-800 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-zinc-500 capitalize">
+                          {detail?.tracker?.provider || detail?.tracker_config?.provider || 'Tracker'}:
+                        </span>
+                        {detail?.tracker?.external_id ? (
+                          detail.tracker.url ? (
+                            <a
+                              href={detail.tracker.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-mono text-violet-600 hover:underline dark:text-violet-400"
+                            >
+                              #{detail.tracker.external_id} <ExternalLink className="h-3 w-3" />
+                            </a>
+                          ) : (
+                            <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                              #{detail.tracker.external_id}
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-zinc-400">Not synced yet</span>
+                        )}
+                        {detail?.tracker?.parent_external_id && (
+                          <span className="text-zinc-500">
+                            (ADR:{' '}
+                            {detail.tracker.parent_url ? (
+                              <a
+                                href={detail.tracker.parent_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="font-mono text-violet-600 hover:underline dark:text-violet-400"
+                              >
+                                #{detail.tracker.parent_external_id}
+                              </a>
+                            ) : (
+                              <span className="font-mono">#{detail.tracker.parent_external_id}</span>
+                            )}
+                            )
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowLinkInput((v) => !v)}
+                          className="inline-flex items-center gap-1 rounded border border-zinc-300 bg-white px-2 py-0.5 text-[11px] text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                        >
+                          <Link2 className="h-3 w-3" /> Link ID
+                        </button>
+                        {detail?.tracker_config?.enabled && (
+                          <button
+                            type="button"
+                            disabled={trackerSyncMut.isPending}
+                            onClick={() => trackerSyncMut.mutate(false)}
+                            className="inline-flex items-center gap-1 rounded bg-violet-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${trackerSyncMut.isPending ? 'animate-spin' : ''}`} />
+                            {trackerSyncMut.isPending ? 'Syncing…' : 'Sync'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {showLinkInput && (
+                      <form
+                        className="flex items-center gap-1.5"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const trimmed = linkTaskId.trim();
+                          if (trimmed) trackerLinkMut.mutate(trimmed);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={linkTaskId}
+                          onChange={(e) => setLinkTaskId(e.target.value)}
+                          placeholder="Existing ClickUp task ID (e.g. 86a1b2c3d)"
+                          className="flex-1 rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                        />
+                        <button
+                          type="submit"
+                          disabled={trackerLinkMut.isPending || !linkTaskId.trim()}
+                          className="rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          Save
+                        </button>
+                      </form>
+                    )}
+                    {(trackerFeedback || detail?.tracker?.last_error) && (
+                      <div
+                        className={`text-[11px] ${
+                          trackerFeedback?.startsWith('Error') || detail?.tracker?.last_error
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        {trackerFeedback || `Last sync error: ${detail?.tracker?.last_error}`}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

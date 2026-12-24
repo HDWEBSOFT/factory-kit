@@ -14,6 +14,7 @@ from factory_kit.adapters.verify import terminate_stale_verify
 from factory_kit.config import load_repo_policy, utc_now_iso
 from factory_kit.db.models import Project
 from factory_kit.ingest import RepoBoardStore, ingest_project, set_stage
+from factory_kit.tracker_sync import maybe_auto_sync_job
 
 
 def _extract_pr_id(pr_url_or_id: str) -> str | None:
@@ -149,6 +150,7 @@ def sync_project(
         res = apply_pr_sync_state(store, job, "completed", pr_id, dry_run=dry_run, pr_url=pr_url)
         if not dry_run:
             ingest_project(session, project)
+            maybe_auto_sync_job(root, str(job["id"]), "merged")
         prompts = [res] if res["open_checks"] > 0 else []
         return {
             "project": project.slug,
@@ -225,6 +227,10 @@ def sync_project(
 
     if not dry_run and synced:
         ingest_project(session, project)
+        for item in synced:
+            new_stage = str(item.get("new_stage") or "")
+            if new_stage in ("merged", "needs-human"):
+                maybe_auto_sync_job(root, str(item["job_id"]), new_stage)
 
     return {
         "project": project.slug,

@@ -37,6 +37,7 @@ from factory_kit.ingest import (
     sync_projects_from_config,
     verify_all_repo_checks,
 )
+from factory_kit.tracker_sync import maybe_auto_sync_job
 
 VALID_STAGES = (
     "spec",
@@ -388,6 +389,7 @@ def workflow_transition(
         pr_url=updated.get("pr"),
     )
     sync_repo_to_db(root)
+    maybe_auto_sync_job(root, job_id, stage)
 
     out: dict[str, Any] = {
         "id": updated["id"],

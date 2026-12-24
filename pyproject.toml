@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.14",
     "fastapi>=0.115",
+    "httpx>=0.27",
     "pydantic>=2.9",
     "sqlalchemy>=2.0",
     "uvicorn[standard]>=0.32",
@@ -25,7 +26,6 @@ Repository = "https://github.com/quynhlv/factory-kit"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.27",
     "pytest>=8.3",
     "ruff>=0.8",
 ]

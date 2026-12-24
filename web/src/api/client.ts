@@ -139,6 +139,20 @@ export const api = {
     postAuthedJson<{ ok: boolean; pane_id: string }>(
       `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent/focus`,
     ),
+  syncJobTracker: (project: string, jobId: string, opts?: { force?: boolean; dry_run?: boolean }) =>
+    postAuthedJson<{
+      project: string;
+      provider: string;
+      synced_count: number;
+      unchanged_count: number;
+      error_count: number;
+      errors: Array<{ entity_type: string; entity_key: string; error: string }>;
+    }>(`/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/tracker/sync`, opts ?? {}),
+  linkJobTracker: (project: string, jobId: string, externalId: string, url?: string) =>
+    postAuthedJson<{ external_id: string; url: string | null }>(
+      `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/tracker/link`,
+      { external_id: externalId, url: url || null },
+    ),
 };
 
 export function useBoardStream(): boolean {

@@ -22,6 +22,7 @@ from factory_kit.adapters.herdr import (
     notify,
     report_job_metadata,
 )
+from factory_kit.adapters.tracker.base import TrackerError
 from factory_kit.adapters.verify import run_dotnet_verify, run_generic_verify, run_python_ts_verify
 from factory_kit.config import (
     build_repo_config_dict,
@@ -53,6 +54,13 @@ from factory_kit.ingest import (
     ingest_all,
     ingest_project,
     sync_projects_from_config,
+)
+from factory_kit.tracker_sync import (
+    discover_project_tracker_lists,
+    get_project_tracker_status,
+    inspect_project_tracker,
+    link_entity_to_tracker,
+    sync_project_tracker,
 )
 from factory_kit.verify_queue import acquire_verify_slot, get_verify_queue_state
 from factory_kit.workflow import (
@@ -905,6 +913,54 @@ def cmd_check_known_failures(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tracker(args: argparse.Namespace) -> int:
+    action = getattr(args, "tracker_action", None) or "status"
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        sync_projects_from_config(session)
+        proj = _resolve_project_from_cwd(session, args.project, explicit_root=args.root)
+        if action == "status":
+            out = get_project_tracker_status(session, proj)
+        elif action == "discover":
+            out = discover_project_tracker_lists(proj, workspace_id=args.workspace_id)
+        elif action == "inspect":
+            out = inspect_project_tracker(proj)
+        elif action == "sync":
+            out = sync_project_tracker(
+                session,
+                proj,
+                job_id=args.job,
+                active_only=bool(args.active_only),
+                dry_run=bool(args.dry_run),
+                force=bool(args.force),
+                recreate=bool(args.recreate),
+            )
+        elif action == "link":
+            out = link_entity_to_tracker(
+                session,
+                proj,
+                entity_type="job",
+                entity_key=args.job_id,
+                external_id=args.external_id,
+                external_url=args.url,
+                parent_external_id=args.parent_id,
+            )
+        elif action == "link-adr":
+            out = link_entity_to_tracker(
+                session,
+                proj,
+                entity_type="adr",
+                entity_key=args.idea_slug,
+                external_id=args.external_id,
+                external_url=args.url,
+            )
+        else:
+            raise ValueError(f"Unknown tracker action '{action}'")
+    print(json.dumps(out, indent=2))
+    return 0 if int(out.get("error_count", 0)) == 0 else 1
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     engine = create_db_engine()
     init_db(engine)
@@ -1326,6 +1382,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_sy.add_argument("--mark-merged")
     p_sy.add_argument("--pr")
 
+    p_tr_cmd = sub.add_parser("tracker", help="Sync ADR tasks and slice specs with external ticket tracker (ClickUp)")
+    tr_sub = p_tr_cmd.add_subparsers(dest="tracker_action", required=True)
+
+    p_tr_st = tr_sub.add_parser("status", help="Show tracker configuration and link counts for a project")
+    p_tr_st.add_argument("--project")
+
+    p_tr_di = tr_sub.add_parser("discover", help="Read-only discovery of remote ClickUp lists and statuses")
+    p_tr_di.add_argument("--project")
+    p_tr_di.add_argument("--workspace-id")
+
+    p_tr_in = tr_sub.add_parser("inspect", help="Inspect remote tracker list/board and print valid status names")
+    p_tr_in.add_argument("--project")
+
+    p_tr_sy = tr_sub.add_parser("sync", help="Sync ADR parent tasks and slice/standalone job specs to tracker")
+    p_tr_sy.add_argument("--project")
+    p_tr_sy.add_argument("--job", help="Sync only a single job ID (and its parent ADR if multi-slice)")
+    p_tr_sy.add_argument("--active-only", action="store_true", help="Only sync jobs not yet merged/failed")
+    p_tr_sy.add_argument("--dry-run", action="store_true", help="Preview tasks/subtasks without calling write APIs")
+    p_tr_sy.add_argument("--force", action="store_true", help="Force update even when content hash is unchanged")
+    p_tr_sy.add_argument("--recreate", action="store_true", help="Recreate remote task if linked external_id is 404")
+
+    p_tr_lk = tr_sub.add_parser("link", help="Link an existing tracker task ID to a job")
+    p_tr_lk.add_argument("job_id")
+    p_tr_lk.add_argument("external_id")
+    p_tr_lk.add_argument("--url")
+    p_tr_lk.add_argument("--parent-id")
+    p_tr_lk.add_argument("--project")
+
+    p_tr_la = tr_sub.add_parser("link-adr", help="Link an existing tracker task ID to an idea ADR")
+    p_tr_la.add_argument("idea_slug")
+    p_tr_la.add_argument("external_id")
+    p_tr_la.add_argument("--url")
+    p_tr_la.add_argument("--project")
+
     p_vf = sub.add_parser("verify", help="Run full verification suite for a job")
     p_vf.add_argument("job_id")
     p_vf.add_argument("--worktree", required=True)
@@ -1397,6 +1487,7 @@ DISPATCH = {
     "risk-gate": cmd_risk_gate,
     "check-known-failures": cmd_check_known_failures,
     "sync": cmd_sync,
+    "tracker": cmd_tracker,
     "verify": cmd_verify,
     "check-evidence-ready": cmd_check_evidence_ready,
     "lock-acquire": cmd_lock_acquire,
@@ -1412,7 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return DISPATCH[args.command](args)
-    except (KeyError, ValueError, FileNotFoundError, PermissionError) as exc:
+    except (KeyError, ValueError, FileNotFoundError, PermissionError, TrackerError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
 

@@ -39,6 +39,7 @@ class Project(Base):
     updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
 
     jobs: Mapped[list[Job]] = relationship(back_populates="project", cascade="all, delete-orphan")
+    tracker_links: Mapped[list[TrackerLink]] = relationship(back_populates="project", cascade="all, delete-orphan")
 
 
 class Job(Base):
@@ -75,6 +76,7 @@ class Job(Base):
     reviews_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     history_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     runtime_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tracker_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     stage_entered_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     updated_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -132,6 +134,29 @@ class JobArtifact(Base):
     updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
 
     job: Mapped[Job] = relationship(back_populates="artifacts")
+
+
+class TrackerLink(Base):
+    __tablename__ = "tracker_links"
+    __table_args__ = (
+        UniqueConstraint("project_id", "entity_type", "entity_key", "provider", name="uq_tracker_links_entity"),
+        Index("ix_tracker_links_project_entity", "project_id", "entity_type", "entity_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    entity_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parent_external_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    last_synced_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_synced_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
+
+    project: Mapped[Project] = relationship(back_populates="tracker_links")
 
 
 class Event(Base):

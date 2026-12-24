@@ -5,6 +5,8 @@ export interface ProjectSummary {
   stack: string;
   forge: string;
   base_branch: string;
+  tracker_provider?: string;
+  tracker_enabled?: boolean;
   total_jobs: number;
   active_jobs: number;
   needs_human: number;
@@ -20,6 +22,31 @@ export interface JobRuntime {
   pane_id?: string;
   agent_name?: string | null;
   updated_at?: string;
+}
+
+export interface JobTrackerInfo {
+  provider: string;
+  external_id: string;
+  url: string | null;
+  parent_external_id: string | null;
+  parent_url: string | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface ProjectTrackerStatus {
+  project: string;
+  provider: string;
+  enabled: boolean;
+  list_id: string;
+  sync_mode: string;
+  sync_on: string[];
+  collapse_single_slice: boolean;
+  token_configured: boolean;
+  token_env: string;
+  linked_adrs: number;
+  linked_jobs: number;
+  error_count: number;
 }
 
 export interface HerdrAgentInfo {
@@ -104,6 +131,7 @@ export interface JobSummary {
   reviews: Record<string, string>;
   history: Array<{ round: number; reviews: Record<string, string>; head_sha?: string }>;
   runtime: JobRuntime | null;
+  tracker?: JobTrackerInfo | null;
   open_checks: number;
   total_checks: number;
   started_at: string | null;
@@ -149,6 +177,7 @@ export interface JobDetail extends JobSummary {
     data: Record<string, unknown>;
   }>;
   artifacts: string[];
+  tracker_config?: ProjectTrackerStatus;
 }
 
 export interface StatsResponse {

@@ -235,6 +235,19 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
                               {job.open_checks} chk
                             </span>
                           )}
+                          {job.tracker?.url && (
+                            <a
+                              href={job.tracker.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              title={`${job.tracker.provider}: ${job.tracker.external_id}`}
+                              className="inline-flex items-center gap-0.5 text-violet-600 hover:underline dark:text-violet-400"
+                            >
+                              {job.tracker.provider === 'clickup' ? 'CU' : job.tracker.provider}{' '}
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          )}
                           {job.pr && (
                             <a
                               href={job.pr}

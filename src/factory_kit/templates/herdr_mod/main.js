@@ -523,6 +523,36 @@ export default class FactoryKitCompanion extends View {
     });
   }
 
+  syncTracker(job, cx) {
+    if (!job) return;
+    this.actionError = null;
+    this.actionStatus = "Syncing tracker…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.mutateJson(
+          `/api/jobs/${encodeURIComponent(job.project)}/${encodeURIComponent(job.id)}/tracker/sync`,
+          {},
+        );
+        if ((res?.error_count ?? 0) > 0 && res?.errors?.[0]?.error) {
+          this.actionError = res.errors[0].error;
+          this.actionStatus = null;
+        } else if ((res?.synced_count ?? 0) > 0) {
+          this.actionStatus = `Synced to ${res.provider} (${res.synced_count})`;
+        } else {
+          this.actionStatus = `${res?.provider || "Tracker"} up to date`;
+        }
+        await this.loadSelectedDetail();
+        this.refresh(cx);
+      } catch (err) {
+        this.actionError = err.message;
+        this.actionStatus = null;
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
   pill(t, id, text, active, onClick) {
     return div()
       .id(id)
@@ -1113,6 +1143,23 @@ export default class FactoryKitCompanion extends View {
                   .child(job.stage),
               )
               .child(div().flex_1())
+              .when(Boolean(job.tracker?.url), (el) =>
+                el.child(
+                  this.actionButton(
+                    t,
+                    "fk-open-tracker",
+                    job.tracker?.provider === "clickup" ? "↗ ClickUp" : `↗ ${job.tracker?.provider || "Ticket"}`,
+                    (_e, cx) => this.openExternalUrl(job.tracker.url, cx),
+                  ),
+                ),
+              )
+              .when(
+                Boolean(this.projects.find((p) => p.slug === job.project)?.tracker_enabled),
+                (el) =>
+                  el.child(
+                    this.actionButton(t, "fk-sync-tracker", "↻ Tracker", (_e, cx) => this.syncTracker(job, cx)),
+                  ),
+              )
               .when(Boolean(job.pr), (el) =>
                 el.child(this.actionButton(t, "fk-open-pr", "↗ PR", (_e, cx) => this.openExternalUrl(job.pr, cx))),
               ),

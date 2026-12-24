@@ -154,6 +154,53 @@ base_branch = "origin/dev"
 | `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
 | `factory-kit verify <job_id> --worktree <path>` | Run stack-aware verification through the cross-repo Global Verify Queue |
 | `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod\|snippet>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
+| `factory-kit tracker <status\|discover\|inspect\|sync\|link\|link-adr>` | Sync ADRs and job specs with external ticket trackers (ClickUp v1) |
+
+## Ticket Tracker Sync (ClickUp)
+
+Projects can sync ADRs and per-job specs into ClickUp (adapter-based so Linear/Jira/Monday can be added later):
+
+- **Multi-slice idea with ADR (`m > 1`)**: creates 1 parent ClickUp Task for the ADR (with a live slice progress table) and 1 Subtask per slice with `spec.md` and manual checks.
+- **Single-slice idea with ADR (`1/1`)**: collapses into 1 combined Task containing both the ADR and `spec.md` (`collapse_single_slice: true` by default).
+- **Standalone job**: creates 1 top-level Task with `spec.md`.
+- **Safe in-place updates**: wraps synced content inside a managed block (`<!-- factory-kit:begin -->` + ClickUp-safe Markdown sentinels) so PM-authored text on linked tasks is preserved.
+
+Add a `"tracker"` section to the repo's `factory/config.json` (never put API tokens in `factory/config.json`):
+
+```json
+"tracker": {
+  "provider": "clickup",
+  "enabled": true,
+  "list_id": "<your-clickup-list-id>",
+  "token_env": "CLICKUP_API_TOKEN",
+  "sync_mode": "auto",
+  "sync_on": ["spec-review", "pr-open", "merged"],
+  "collapse_single_slice": true,
+  "tags": ["factory-kit"],
+  "stage_map": {
+    "spec": "to do",
+    "spec-review": "in review",
+    "build": "in progress",
+    "pr-open": "pr open",
+    "merged": "complete"
+  }
+}
+```
+
+Set `CLICKUP_API_TOKEN` in your shell environment or store it in `~/.factory-kit/credentials.toml` (`chmod 600`):
+
+```toml
+[tracker.clickup]
+token = "pk_..."
+```
+
+Then inspect valid list statuses, preview with `--dry-run`, and sync:
+
+```bash
+factory-kit tracker inspect --project hdxhome
+factory-kit tracker sync --project hdxhome --active-only --dry-run
+factory-kit tracker sync --project hdxhome --job 031-job-status-locking
+```
 
 ## Development & Testing
 

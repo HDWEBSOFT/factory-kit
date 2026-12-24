@@ -47,9 +47,11 @@ def _ensure_additive_columns(engine: Engine) -> None:
     if "jobs" not in insp.get_table_names():
         return
     cols = {c["name"] for c in insp.get_columns("jobs")}
-    if "runtime_json" not in cols:
-        with engine.begin() as conn:
+    with engine.begin() as conn:
+        if "runtime_json" not in cols:
             conn.execute(text("ALTER TABLE jobs ADD COLUMN runtime_json TEXT"))
+        if "tracker_json" not in cols:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN tracker_json TEXT"))
 
 
 def init_db(engine: Engine) -> None:

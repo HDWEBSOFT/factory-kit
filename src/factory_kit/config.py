@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -30,6 +31,10 @@ def get_home_dir() -> Path:
 
 def get_config_path() -> Path:
     return get_home_dir() / "config.toml"
+
+
+def get_credentials_path() -> Path:
+    return get_home_dir() / "credentials.toml"
 
 
 def _toml_quote(val: str) -> str:
@@ -67,6 +72,24 @@ DEFAULT_HERDR_CONFIG: dict[str, Any] = {
 DEFAULT_VERIFY_QUEUE_CONFIG: dict[str, Any] = {
     "max_concurrent": 1,
     "queue_poll_ms": 1000,
+}
+
+DEFAULT_TRACKER_CONFIG: dict[str, Any] = {
+    "provider": "none",
+    "enabled": False,
+    "workspace_id": "",
+    "list_id": "",
+    "token_env": "CLICKUP_API_TOKEN",
+    "token_file": "",
+    "sync_mode": "auto",
+    "sync_on": ["spec-review", "pr-open", "merged"],
+    "collapse_single_slice": True,
+    "sync_spec": True,
+    "sync_adr": True,
+    "tags": ["factory-kit"],
+    "stage_map": {},
+    "adr_stage_map": {},
+    "api_base_url": "",
 }
 
 
@@ -515,3 +538,115 @@ def load_repo_policy(root: Path, stack_hint: str | None = None) -> dict[str, Any
     policy["forge"] = repo_cfg.get("project", {}).get("forge") or detect_project(root)["forge"]
     policy["stack"] = stack
     return policy
+
+
+def load_tracker_config(root: Path) -> dict[str, Any]:
+    repo_cfg = load_repo_config(root)
+    merged = copy.deepcopy(DEFAULT_TRACKER_CONFIG)
+    custom = repo_cfg.get("tracker")
+    if isinstance(custom, dict):
+        merged = deep_merge(merged, custom)
+    provider = str(merged.get("provider") or "none").strip().lower()
+    merged["provider"] = provider or "none"
+    if not isinstance(merged.get("sync_on"), list):
+        merged["sync_on"] = list(DEFAULT_TRACKER_CONFIG["sync_on"])
+    if not isinstance(merged.get("tags"), list):
+        merged["tags"] = []
+    if not isinstance(merged.get("stage_map"), dict):
+        merged["stage_map"] = {}
+    if not isinstance(merged.get("adr_stage_map"), dict):
+        merged["adr_stage_map"] = {}
+    return merged
+
+
+def _read_token_from_env_file(path: Path, var_name: str) -> str | None:
+    if not var_name or not path.exists() or not path.is_file():
+        return None
+    pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(var_name)}\s*=\s*(.*)$")
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        m = pattern.match(line)
+        if not m:
+            continue
+        raw_val = m.group(1).strip()
+        if not raw_val:
+            return None
+        try:
+            parts = shlex.split(raw_val, comments=True)
+        except ValueError:
+            return None
+        if len(parts) == 1 and parts[0]:
+            return parts[0]
+        return None
+    return None
+
+
+def resolve_tracker_token(
+    tracker_cfg: dict[str, Any],
+    project_slug: str | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> str | None:
+    """Resolve tracker API token from env var, optional repo token_file, or ~/.factory-kit/credentials.toml."""
+    provider = str(tracker_cfg.get("provider") or "").strip().lower()
+    default_env_map = {
+        "clickup": "CLICKUP_API_TOKEN",
+        "linear": "LINEAR_API_KEY",
+        "jira": "JIRA_API_TOKEN",
+        "monday": "MONDAY_API_TOKEN",
+    }
+    token_env = str(tracker_cfg.get("token_env") or default_env_map.get(provider, "")).strip()
+    if token_env:
+        env_val = os.environ.get(token_env, "").strip()
+        if env_val:
+            return env_val
+
+    fallback_env = default_env_map.get(provider)
+    if fallback_env and fallback_env != token_env:
+        env_val = os.environ.get(fallback_env, "").strip()
+        if env_val:
+            return env_val
+
+    token_file = str(tracker_cfg.get("token_file") or "").strip()
+    if token_file and token_env:
+        tf_path = Path(token_file).expanduser()
+        if not tf_path.is_absolute() and repo_root is not None:
+            tf_path = (repo_root / tf_path).resolve()
+        file_val = _read_token_from_env_file(tf_path, token_env)
+        if file_val:
+            return file_val
+
+    creds_path = get_credentials_path()
+    if not creds_path.exists():
+        return None
+    try:
+        with creds_path.open("rb") as fh:
+            creds = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+    tracker_section = creds.get("tracker")
+    if isinstance(tracker_section, dict):
+        if project_slug:
+            proj_entry = tracker_section.get(project_slug)
+            if isinstance(proj_entry, dict) and str(proj_entry.get("token") or "").strip():
+                return str(proj_entry["token"]).strip()
+            if isinstance(proj_entry, str) and proj_entry.strip():
+                return proj_entry.strip()
+        if provider:
+            prov_entry = tracker_section.get(provider)
+            if isinstance(prov_entry, dict) and str(prov_entry.get("token") or "").strip():
+                return str(prov_entry["token"]).strip()
+            if isinstance(prov_entry, str) and prov_entry.strip():
+                return prov_entry.strip()
+
+    if provider:
+        top_entry = creds.get(provider)
+        if isinstance(top_entry, dict) and str(top_entry.get("token") or "").strip():
+            return str(top_entry["token"]).strip()
+        if isinstance(top_entry, str) and top_entry.strip():
+            return top_entry.strip()
+    return None
