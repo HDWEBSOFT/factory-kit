@@ -22,10 +22,14 @@ from factory_kit.config import (
     utc_now_iso,
     utc_today_str,
 )
-from factory_kit.db.models import Event, Job, JobCheck, JobReview, Project
+from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project
 
 ACTIVE_STAGES = ("spec", "build", "review", "approve")
 WAIT_STAGES = ("spec-review", "needs-human", "pr-open")
+ARTIFACT_EXTENSIONS = frozenset({".md", ".log", ".txt", ".json", ".xml"})
+MAX_ARTIFACT_DB_BYTES = 512 * 1024
+_TRUNCATE_HEAD_BYTES = 128 * 1024
+_TRUNCATE_TAIL_BYTES = 384 * 1024
 
 
 def parse_iso(ts: str) -> dt.datetime | None:
@@ -221,6 +225,79 @@ def _compute_durations(raw_job: dict[str, Any]) -> tuple[int | None, int | None]
     return active, wait
 
 
+def _read_bounded_artifact(path: Path) -> tuple[str, int, float, str, bool]:
+    stat = path.stat()
+    size_bytes = int(stat.st_size)
+    mtime = float(stat.st_mtime)
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if len(raw) <= MAX_ARTIFACT_DB_BYTES:
+        return raw.decode("utf-8", errors="replace"), size_bytes, mtime, digest, False
+    head = raw[:_TRUNCATE_HEAD_BYTES].decode("utf-8", errors="replace")
+    tail = raw[-_TRUNCATE_TAIL_BYTES:].decode("utf-8", errors="replace")
+    omitted = len(raw) - _TRUNCATE_HEAD_BYTES - _TRUNCATE_TAIL_BYTES
+    content = f"{head}\n\n... [{omitted} bytes truncated in DB snapshot] ...\n\n{tail}"
+    return content, size_bytes, mtime, digest, True
+
+
+def _ingest_job_artifacts(session: Session, project_root: Path, job_row: Job, now: str) -> int:
+    job_dir = (project_root / "factory" / "jobs" / job_row.job_key).resolve()
+    if not job_dir.exists() or not job_dir.is_dir():
+        return 0
+
+    existing_rows = {
+        row.rel_path: row
+        for row in session.execute(select(JobArtifact).where(JobArtifact.job_id == job_row.id)).scalars().all()
+    }
+    upserted = 0
+    for path in sorted(job_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in ARTIFACT_EXTENSIONS:
+            continue
+        try:
+            resolved = path.resolve()
+            rel_path = resolved.relative_to(job_dir).as_posix()
+            stat = resolved.stat()
+        except (OSError, ValueError):
+            continue
+
+        size_bytes = int(stat.st_size)
+        mtime = float(stat.st_mtime)
+        current = existing_rows.get(rel_path)
+        if current is not None and current.size_bytes == size_bytes and abs(current.mtime - mtime) < 1e-6:
+            continue
+
+        try:
+            content, size_bytes, mtime, digest, truncated = _read_bounded_artifact(resolved)
+        except OSError:
+            continue
+
+        if current is None:
+            session.add(
+                JobArtifact(
+                    job_id=job_row.id,
+                    rel_path=rel_path,
+                    content=content,
+                    size_bytes=size_bytes,
+                    mtime=mtime,
+                    sha256=digest,
+                    truncated=truncated,
+                    updated_at=now,
+                )
+            )
+        else:
+            current.content = content
+            current.size_bytes = size_bytes
+            current.mtime = mtime
+            current.sha256 = digest
+            current.truncated = truncated
+            current.updated_at = now
+        upserted += 1
+
+    return upserted
+
+
 def ingest_project(session: Session, project: Project) -> dict[str, Any]:
     root = Path(project.root_path)
     factory_dir = root / "factory"
@@ -229,6 +306,7 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
     now = utc_now_iso()
 
     jobs_upserted = 0
+    artifacts_upserted = 0
     if board_path.exists():
         raw_text = board_path.read_text(encoding="utf-8").strip()
         board = json.loads(raw_text) if raw_text else {"jobs": []}
@@ -338,6 +416,7 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
                         note=chk.get("note"),
                     )
                 )
+            artifacts_upserted += _ingest_job_artifacts(session, root, job_row, now)
             jobs_upserted += 1
 
     events_inserted = 0
@@ -383,6 +462,7 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
     return {
         "project": project.slug,
         "jobs_upserted": jobs_upserted,
+        "artifacts_upserted": artifacts_upserted,
         "events_inserted": events_inserted,
     }
 

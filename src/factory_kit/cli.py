@@ -43,7 +43,7 @@ from factory_kit.daemon import (
     restart_daemon,
     uninstall_daemon,
 )
-from factory_kit.db.models import Job, JobCheck, Project
+from factory_kit.db.models import Job, JobArtifact, JobCheck, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
 from factory_kit.guard import run_guard_stdin
 from factory_kit.herdr_mod import herdr_mod_status, install_herdr_mod, uninstall_herdr_mod
@@ -545,6 +545,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     with session_scope(engine) as session:
         projects = sync_projects_from_config(session)
         job_count = len(session.execute(select(Job.id)).scalars().all())
+        artifact_count = len(session.execute(select(JobArtifact.id)).scalars().all())
         project_rows = [
             {
                 "slug": p.slug,
@@ -562,6 +563,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "config_file": str(get_config_path()),
         "database_url": get_database_url(),
         "total_jobs_in_db": job_count,
+        "total_artifacts_in_db": artifact_count,
         "projects": project_rows,
         "claude_global": {
             "agents": global_agents,

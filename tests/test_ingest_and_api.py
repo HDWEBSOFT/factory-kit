@@ -312,3 +312,87 @@ def test_api_exclude_projects_filters_jobs_checks_and_stats(tmp_path: Path, monk
         assert stats_alpha["open_checks"] == 1
         assert [p["slug"] for p in stats_alpha["by_project"]] == ["alpha"]
         assert stats_alpha["escalation_triggers"] == [{"trigger": "Alpha trigger", "count": 1}]
+
+
+def test_job_artifacts_persisted_in_db_and_survive_disk_deletion(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    home_dir = tmp_path / "fk-home"
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(home_dir))
+
+    repo = tmp_path / "repo-art"
+    _seed_repo(
+        repo,
+        "gamma",
+        jobs=[{"id": "001-persisted", "title": "Persist artifacts", "stage": "merged", "round": 1}],
+        events=[],
+    )
+    job_dir = repo / "factory" / "jobs" / "001-persisted"
+    (job_dir / "round-1").mkdir(parents=True)
+    (job_dir / "spec.md").write_text("# Spec v1\nFull content here.\n", encoding="utf-8")
+    (job_dir / "round-1" / "review-principal.md").write_text("Verdict: PASS\n", encoding="utf-8")
+    big_log = ("HEAD-LINE\n" + ("A" * 200_000) + "\nMIDDLE\n" + ("B" * 400_000) + "\nTAIL-FAILURE\n")
+    (job_dir / "verify.log").write_text(big_log, encoding="utf-8")
+
+    register_project_in_config(
+        {
+            "slug": "gamma",
+            "name": "Gamma",
+            "root_path": str(repo),
+            "stack": "generic",
+            "forge": "manual",
+            "base_branch": "origin/main",
+        }
+    )
+
+    app = create_app(watch=False)
+    with TestClient(app) as client:
+        # Second ingest with unchanged files should upsert 0 artifacts
+        reingest = client.post("/api/projects/gamma/ingest").json()
+        assert reingest["artifacts_upserted"] == 0
+
+        # Live disk read returns source=disk and full untruncated log
+        live_spec = client.get("/api/jobs/gamma/001-persisted/artifacts/spec.md").json()
+        assert live_spec["source"] == "disk"
+        assert "Full content here." in live_spec["content"]
+
+        live_log = client.get("/api/jobs/gamma/001-persisted/artifacts/verify.log").json()
+        assert live_log["source"] == "disk"
+        assert live_log["truncated"] is False
+        assert len(live_log["content"]) == len(big_log)
+
+        # Update spec.md on disk -> next ingest updates DB snapshot
+        (job_dir / "spec.md").write_text("# Spec v2\nUpdated content.\n", encoding="utf-8")
+        reingest2 = client.post("/api/projects/gamma/ingest").json()
+        assert reingest2["artifacts_upserted"] == 1
+
+        # Delete entire job artifact directory on disk
+        shutil.rmtree(job_dir)
+        assert not job_dir.exists()
+
+        # Re-ingest after deletion must NOT wipe persisted DB artifacts
+        client.post("/api/projects/gamma/ingest")
+
+        detail = client.get("/api/jobs/gamma/001-persisted").json()
+        assert set(detail["artifacts"]) == {"round-1/review-principal.md", "spec.md", "verify.log"}
+
+        db_spec = client.get("/api/jobs/gamma/001-persisted/artifacts/spec.md").json()
+        assert db_spec["source"] == "db"
+        assert db_spec["truncated"] is False
+        assert "# Spec v2" in db_spec["content"]
+
+        db_rev = client.get("/api/jobs/gamma/001-persisted/artifacts/round-1/review-principal.md").json()
+        assert db_rev["source"] == "db"
+        assert "Verdict: PASS" in db_rev["content"]
+
+        db_log = client.get("/api/jobs/gamma/001-persisted/artifacts/verify.log").json()
+        assert db_log["source"] == "db"
+        assert db_log["truncated"] is True
+        assert "HEAD-LINE" in db_log["content"]
+        assert "TAIL-FAILURE" in db_log["content"]
+        assert "truncated in DB snapshot" in db_log["content"]
+
+        # Traversal remains blocked even in DB fallback path
+        bad = client.get("/api/jobs/gamma/001-persisted/artifacts/..%2Fboard.json")
+        assert bad.status_code in (400, 403)
+

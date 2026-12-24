@@ -35,7 +35,7 @@ from factory_kit.adapters.herdr import (
     send_prompt,
 )
 from factory_kit.config import utc_now_iso
-from factory_kit.db.models import Event, Job, JobCheck, JobReview, Project
+from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project
 from factory_kit.db.session import create_db_engine, init_db, make_session_factory
 from factory_kit.ingest import (
     ingest_all,
@@ -176,16 +176,24 @@ def _list_job_artifacts(project_root: Path, job_key: str) -> list[str]:
     return files
 
 
-def _safe_artifact_path(project_root: Path, job_key: str, rel_path: str) -> Path:
+def _validate_artifact_rel_path(rel_path: str) -> str:
     if not rel_path or rel_path.startswith("/") or "\\" in rel_path:
         raise HTTPException(status_code=400, detail="Invalid artifact path")
+    parts = [p for p in rel_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise HTTPException(status_code=403, detail="Artifact path escapes job directory")
+    return "/".join(parts)
+
+
+def _try_disk_artifact_path(project_root: Path, job_key: str, rel_path: str) -> Path | None:
+    clean_rel = _validate_artifact_rel_path(rel_path)
     job_dir = (project_root / "factory" / "jobs" / job_key).resolve()
-    candidate = (job_dir / rel_path).resolve()
+    candidate = (job_dir / clean_rel).resolve()
     if not candidate.is_relative_to(job_dir):
         raise HTTPException(status_code=403, detail="Artifact path escapes job directory")
-    if not candidate.exists() or not candidate.is_file():
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    return candidate
+    if candidate.exists() and candidate.is_file():
+        return candidate
+    return None
 
 
 def _parse_csv_slugs(value: str | None) -> list[str]:
@@ -470,23 +478,48 @@ def create_app(
                 }
                 for e in events
             ]
-            data["artifacts"] = _list_job_artifacts(Path(proj.root_path), job.job_key)
+            disk_artifacts = _list_job_artifacts(Path(proj.root_path), job.job_key)
+            db_artifacts = (
+                session.execute(select(JobArtifact.rel_path).where(JobArtifact.job_id == job.id))
+                .scalars()
+                .all()
+            )
+            data["artifacts"] = sorted(set(disk_artifacts) | set(db_artifacts))
             return data
 
     @app.get("/api/jobs/{project_slug}/{job_key}/artifacts/{artifact_path:path}")
     def read_job_artifact(project_slug: str, job_key: str, artifact_path: str) -> dict[str, Any]:
+        clean_rel = _validate_artifact_rel_path(artifact_path)
         with session_factory() as session:
             proj = session.execute(select(Project).where(Project.slug == project_slug)).scalar_one_or_none()
             if proj is None:
                 raise HTTPException(status_code=404, detail="Project not found")
-            target = _safe_artifact_path(Path(proj.root_path), job_key, artifact_path)
-            content = target.read_text(encoding="utf-8", errors="replace")
-            stat = target.stat()
+            target = _try_disk_artifact_path(Path(proj.root_path), job_key, clean_rel)
+            if target is not None:
+                content = target.read_text(encoding="utf-8", errors="replace")
+                stat = target.stat()
+                return {
+                    "path": clean_rel,
+                    "size": stat.st_size,
+                    "mtime": stat.st_mtime,
+                    "content": content,
+                    "source": "disk",
+                    "truncated": False,
+                }
+            row = session.execute(
+                select(JobArtifact)
+                .join(Job, JobArtifact.job_id == Job.id)
+                .where(Job.project_id == proj.id, Job.job_key == job_key, JobArtifact.rel_path == clean_rel)
+            ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Artifact not found")
             return {
-                "path": artifact_path,
-                "size": stat.st_size,
-                "mtime": stat.st_mtime,
-                "content": content,
+                "path": row.rel_path,
+                "size": row.size_bytes,
+                "mtime": row.mtime,
+                "content": row.content,
+                "source": "db",
+                "truncated": bool(row.truncated),
             }
 
     @app.get("/api/jobs/{project_slug}/{job_key}/logs/stream")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import (
     Boolean,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -81,6 +82,7 @@ class Job(Base):
     project: Mapped[Project] = relationship(back_populates="jobs")
     reviews: Mapped[list[JobReview]] = relationship(back_populates="job", cascade="all, delete-orphan")
     checks: Mapped[list[JobCheck]] = relationship(back_populates="job", cascade="all, delete-orphan")
+    artifacts: Mapped[list[JobArtifact]] = relationship(back_populates="job", cascade="all, delete-orphan")
 
 
 class JobReview(Base):
@@ -110,6 +112,26 @@ class JobCheck(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     job: Mapped[Job] = relationship(back_populates="checks")
+
+
+class JobArtifact(Base):
+    __tablename__ = "job_artifacts"
+    __table_args__ = (
+        UniqueConstraint("job_id", "rel_path", name="uq_job_artifacts_job_rel_path"),
+        Index("ix_job_artifacts_job_id", "job_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
+    rel_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    mtime: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
+
+    job: Mapped[Job] = relationship(back_populates="artifacts")
 
 
 class Event(Base):
