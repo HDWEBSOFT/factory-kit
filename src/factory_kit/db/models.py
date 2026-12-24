@@ -73,6 +73,7 @@ class Job(Base):
     skipped_gates_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     reviews_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     history_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    runtime_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     stage_entered_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     updated_at: Mapped[str | None] = mapped_column(String(40), nullable=True)

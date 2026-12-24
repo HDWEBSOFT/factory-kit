@@ -29,4 +29,11 @@ factory-kit init
 
 # Launch the shared multi-project dashboard
 factory-kit serve
+
+# Or install as an always-on macOS launchd background daemon (http://127.0.0.1:8787)
+factory-kit daemon install
+factory-kit open
+
+# Optional: print Herdr sidebar config snippet ($factory_job / $factory_stage)
+factory-kit herdr snippet
 ```

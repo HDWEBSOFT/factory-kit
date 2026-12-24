@@ -277,6 +277,8 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
             job_row.skipped_gates_json = json.dumps(raw_job.get("skipped_gates") or [])
             job_row.reviews_json = json.dumps(raw_job.get("reviews") or {})
             job_row.history_json = json.dumps(raw_job.get("history") or [])
+            runtime_obj = raw_job.get("runtime") if isinstance(raw_job.get("runtime"), dict) else None
+            job_row.runtime_json = json.dumps(runtime_obj) if runtime_obj is not None else None
             job_row.started_at = raw_job.get("started_at")
             job_row.stage_entered_at = raw_job.get("stage_entered_at")
             job_row.updated_at = raw_job.get("updated") or now
@@ -463,3 +465,39 @@ def verify_all_repo_checks(
     ingest_project(session, project)
     open_remaining = sum(1 for c in updated.get("checks", []) if c.get("status") in ("open", "failed"))
     return {"job_id": job_key, "verified_count": count[0], "open_remaining": open_remaining}
+
+
+def update_repo_job_runtime(
+    session: Session,
+    project: Project,
+    job_key: str,
+    runtime: dict[str, Any] | None,
+) -> dict[str, Any]:
+    store = RepoBoardStore(Path(project.root_path), project_slug=project.slug)
+
+    def mut(job: dict[str, Any]) -> dict[str, Any]:
+        job["runtime"] = runtime
+        job["updated"] = utc_now_iso()
+        return job
+
+    updated = store.update_job(job_key, mut)
+    store.emit_event(
+        job_key,
+        "agent.bound" if runtime else "agent.unbound",
+        {"pane_id": (runtime or {}).get("pane_id"), "workspace_id": (runtime or {}).get("workspace_id")},
+        runtime="dashboard",
+    )
+    ingest_project(session, project)
+    return {"job_id": job_key, "runtime": updated.get("runtime")}
+
+
+def record_repo_agent_event(
+    session: Session,
+    project: Project,
+    job_key: str,
+    event_name: str,
+    data: dict[str, Any],
+) -> None:
+    store = RepoBoardStore(Path(project.root_path), project_slug=project.slug)
+    store.emit_event(job_key, event_name, data, runtime="dashboard")
+    ingest_project(session, project)

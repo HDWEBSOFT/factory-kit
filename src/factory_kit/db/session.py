@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from factory_kit.config import get_database_url
@@ -42,8 +42,19 @@ def create_db_engine(database_url: str | None = None) -> Engine:
     return engine
 
 
+def _ensure_additive_columns(engine: Engine) -> None:
+    insp = inspect(engine)
+    if "jobs" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("jobs")}
+    if "runtime_json" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN runtime_json TEXT"))
+
+
 def init_db(engine: Engine) -> None:
     Base.metadata.create_all(engine)
+    _ensure_additive_columns(engine)
 
 
 def make_session_factory(engine: Engine) -> sessionmaker[Session]:

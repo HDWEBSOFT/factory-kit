@@ -12,6 +12,70 @@ export interface ProjectSummary {
   last_synced_at: string | null;
 }
 
+export interface JobRuntime {
+  kind: string;
+  session?: string;
+  workspace_id?: string;
+  tab_id?: string;
+  pane_id?: string;
+  agent_name?: string | null;
+  updated_at?: string;
+}
+
+export interface HerdrAgentInfo {
+  pane_id: string;
+  workspace_id: string;
+  tab_id: string;
+  terminal_id: string | null;
+  agent: string;
+  display_agent: string | null;
+  name: string | null;
+  status: 'idle' | 'working' | 'blocked' | 'done' | 'unknown' | string;
+  cwd: string;
+  foreground_cwd: string;
+  focused: boolean;
+  interactive_ready: boolean | null;
+  title: string;
+  tokens: Record<string, string>;
+}
+
+export interface HerdrStatusResponse {
+  enabled?: boolean;
+  available: boolean;
+  binary: string | null;
+  version: string | null;
+  error: string | null;
+  agents: HerdrAgentInfo[];
+}
+
+export interface VerifyQueueEntry {
+  token: string;
+  project: string;
+  job_id: string;
+  worktree: string;
+  pid: number;
+  slot?: number;
+  queued_at: string;
+  started_at?: string;
+}
+
+export interface VerifyQueueState {
+  max_concurrent: number;
+  active: VerifyQueueEntry[];
+  queued: VerifyQueueEntry[];
+}
+
+export interface JobAgentResponse {
+  herdr_available: boolean;
+  herdr_error: string | null;
+  runtime: JobRuntime | null;
+  binding_mode: 'bound' | 'inferred' | 'unbound';
+  bound_pane_id: string | null;
+  stale_binding: boolean;
+  agent: HerdrAgentInfo | null;
+  available_agents: HerdrAgentInfo[];
+}
+
 export interface JobSummary {
   project: string;
   project_name: string;
@@ -39,6 +103,7 @@ export interface JobSummary {
   skipped_gates: string[];
   reviews: Record<string, string>;
   history: Array<{ round: number; reviews: Record<string, string>; head_sha?: string }>;
+  runtime: JobRuntime | null;
   open_checks: number;
   total_checks: number;
   started_at: string | null;

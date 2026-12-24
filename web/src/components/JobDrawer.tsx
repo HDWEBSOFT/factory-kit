@@ -2,15 +2,17 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X, ExternalLink, Check, AlertTriangle } from 'lucide-react';
 import { api, formatDuration } from '../api/client';
-import type { JobSummary } from '../types';
+import type { HerdrAgentInfo, JobSummary } from '../types';
+import { AgentPanel } from './AgentPanel';
 import { MarkdownView } from './MarkdownView';
 
 interface JobDrawerProps {
   job: JobSummary | null;
   onClose: () => void;
+  herdrAgents?: HerdrAgentInfo[];
 }
 
-type DrawerTab = 'overview' | 'spec' | 'build' | 'reviews' | 'verify' | 'checks';
+type DrawerTab = 'overview' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'checks';
 
 const DRAWER_WIDTH_STORAGE_KEY = 'factory-kit-drawer-width';
 const DEFAULT_DRAWER_WIDTH = 768;
@@ -48,7 +50,7 @@ function saveDrawerWidth(width: number): void {
   }
 }
 
-export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
+export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents = [] }) => {
   const qc = useQueryClient();
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [selectedReview, setSelectedReview] = useState<string>('');
@@ -252,6 +254,8 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
 
   const logFiles = detail?.artifacts.filter((a) => a.endsWith('.log')) ?? ['verify.log'];
   const reviewFiles = detail?.artifacts.filter((a) => a.startsWith('round-') && a.endsWith('.md')) ?? [];
+  const boundAgent = job.runtime?.pane_id ? herdrAgents.find((a) => a.pane_id === job.runtime?.pane_id) : undefined;
+  const agentNeedsAttention = boundAgent?.status === 'blocked' || job.stage === 'needs-human';
 
   return (
     <div
@@ -327,18 +331,21 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
           </button>
         </div>
 
-        <div className="flex gap-1 border-b border-zinc-200 px-5 py-2 text-xs dark:border-zinc-800">
-          {(['overview', 'spec', 'build', 'reviews', 'verify', 'checks'] as const).map((t) => (
+        <div className="flex flex-wrap gap-1 border-b border-zinc-200 px-5 py-2 text-xs dark:border-zinc-800">
+          {(['overview', 'agent', 'spec', 'build', 'reviews', 'verify', 'checks'] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
-              className={`rounded-md px-2.5 py-1 capitalize transition ${
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 capitalize transition ${
                 tab === t
                   ? 'bg-zinc-100 text-zinc-900 font-medium dark:bg-zinc-800 dark:text-zinc-100'
                   : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
               {t === 'verify' ? 'Verify & Log' : t === 'checks' ? `Checks (${detail?.checks.length ?? job.total_checks})` : t}
+              {t === 'agent' && agentNeedsAttention && (
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
+              )}
             </button>
           ))}
         </div>
@@ -426,6 +433,8 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose }) => {
               )}
             </div>
           )}
+
+          {tab === 'agent' && <AgentPanel job={job} />}
 
           {tab === 'spec' &&
             (specArtifact.data?.content ? (

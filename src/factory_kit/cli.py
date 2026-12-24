@@ -15,16 +15,33 @@ from sqlalchemy import select
 
 from factory_kit import __version__
 from factory_kit.adapters.forge import sync_project
+from factory_kit.adapters.herdr import (
+    current_herdr_context,
+    herdr_sidebar_snippet,
+    herdr_status,
+    notify,
+    report_job_metadata,
+)
 from factory_kit.adapters.verify import run_dotnet_verify, run_generic_verify, run_python_ts_verify
 from factory_kit.config import (
     build_repo_config_dict,
     detect_project,
     get_config_path,
     get_database_url,
+    get_herdr_config,
     get_home_dir,
+    get_server_config,
     load_repo_policy,
     register_project_in_config,
     utc_now_iso,
+)
+from factory_kit.daemon import (
+    daemon_status,
+    install_daemon,
+    open_dashboard,
+    read_daemon_logs,
+    restart_daemon,
+    uninstall_daemon,
 )
 from factory_kit.db.models import Job, JobCheck, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
@@ -36,6 +53,7 @@ from factory_kit.ingest import (
     ingest_project,
     sync_projects_from_config,
 )
+from factory_kit.verify_queue import acquire_verify_slot, get_verify_queue_state
 from factory_kit.workflow import (
     git_diff_files,
     resolve_repo_root,
@@ -500,7 +518,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
     tools: dict[str, str | None] = {}
-    for binary in ("factory-kit", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
+    for binary in ("factory-kit", "herdr", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
         tools[binary] = shutil.which(binary)
 
     claude_dir = Path.home() / ".claude"
@@ -555,6 +573,10 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             "skill_installed": agy_skill,
             "agents": agy_agents,
         },
+        "daemon": daemon_status(),
+        "herdr": {k: v for k, v in herdr_status().items() if k != "agents"}
+        | {"agent_count": len(herdr_status().get("agents", []))},
+        "verify_queue": get_verify_queue_state(),
         "tools": tools,
     }
     print(json.dumps(report, indent=2))
@@ -582,9 +604,60 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     from factory_kit.server import create_app
 
+    srv_cfg = get_server_config()
+    host = args.host or str(srv_cfg.get("host") or "127.0.0.1")
+    port = int(args.port if args.port is not None else (srv_cfg.get("port") or 8787))
     app = create_app(database_url=args.database_url, watch=not args.no_watch)
-    uvicorn.run(app, host=args.host, port=int(args.port), log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info")
     return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    action = args.daemon_action
+    if action == "install":
+        out = install_daemon(host=args.host, port=args.port, database_url=args.database_url)
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("installed") else 1
+    if action == "uninstall":
+        print(json.dumps(uninstall_daemon(), indent=2))
+        return 0
+    if action == "restart":
+        out = restart_daemon()
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("running") else 1
+    if action == "status":
+        print(json.dumps(daemon_status(), indent=2))
+        return 0
+    if action == "logs":
+        if args.follow:
+            log_path = Path(daemon_status()["log_dir"]) / (
+                "server.stdout.log" if args.stream == "stdout" else "server.stderr.log"
+            )
+            if not log_path.exists():
+                print(f"Log file does not exist yet: {log_path}", file=sys.stderr)
+                return 1
+            proc = subprocess.run(["tail", "-n", str(args.lines), "-f", str(log_path)], check=False)
+            return proc.returncode
+        print(read_daemon_logs(lines=int(args.lines), stream=args.stream))
+        return 0
+    raise ValueError(f"Unknown daemon action: {action}")
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    out = open_dashboard(host=args.host, port=args.port)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_herdr(args: argparse.Namespace) -> int:
+    action = args.herdr_action
+    if action == "snippet":
+        print(herdr_sidebar_snippet(), end="")
+        return 0
+    if action == "status":
+        print(json.dumps(herdr_status(), indent=2))
+        return 0
+    raise ValueError(f"Unknown herdr action: {action}")
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -841,9 +914,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
-    worktree = Path(args.worktree).expanduser().resolve()
-    root = _resolve_repo_for_cli(args.root, args.project)
+def _execute_verify(args: argparse.Namespace, root: Path, worktree: Path) -> int:
     local_cli = root / "factory" / "cli.py"
     policy = load_repo_policy(root)
     verify_cfg = policy.get("verify") or {}
@@ -952,6 +1023,50 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if res["status"] == "PASS" else 1
 
 
+def cmd_verify(args: argparse.Namespace) -> int:
+    worktree = Path(args.worktree).expanduser().resolve()
+    root = _resolve_repo_for_cli(args.root, args.project)
+    project_slug = args.project or detect_project(root)["slug"]
+    herdr_ctx = current_herdr_context()
+    pane_id = str((herdr_ctx or {}).get("pane_id") or "")
+
+    def _on_queue_wait(_active: list[dict[str, Any]]) -> None:
+        if pane_id:
+            report_job_metadata(
+                pane_id,
+                project_slug=project_slug,
+                job_id=args.job_id,
+                stage="verify",
+                stage_label="verify(queued)",
+            )
+
+    if getattr(args, "no_queue", False):
+        if pane_id:
+            report_job_metadata(pane_id, project_slug=project_slug, job_id=args.job_id, stage="verify")
+        rc = _execute_verify(args, root, worktree)
+    else:
+        with acquire_verify_slot(project_slug, args.job_id, worktree, on_wait=_on_queue_wait):
+            if pane_id:
+                report_job_metadata(pane_id, project_slug=project_slug, job_id=args.job_id, stage="verify")
+            rc = _execute_verify(args, root, worktree)
+
+    if pane_id:
+        report_job_metadata(
+            pane_id,
+            project_slug=project_slug,
+            job_id=args.job_id,
+            stage="verify",
+            stage_label="verify(PASS)" if rc == 0 else "verify(FAIL)",
+        )
+    if rc != 0 and get_herdr_config().get("notify_verify_fail", True):
+        notify(
+            f"Factory: verify FAIL ({project_slug})",
+            f"{args.job_id} failed verification",
+            sound="request",
+        )
+    return rc
+
+
 def cmd_check_evidence_ready(args: argparse.Namespace) -> int:
     root = _resolve_repo_for_cli(args.root, args.project)
     out = workflow_check_evidence_ready(root)
@@ -1051,10 +1166,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--project")
 
     p_srv = sub.add_parser("serve", help="Run FastAPI dashboard + live SSE server")
-    p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=8787)
+    p_srv.add_argument("--host")
+    p_srv.add_argument("--port", type=int)
     p_srv.add_argument("--database-url")
     p_srv.add_argument("--no-watch", action="store_true")
+
+    p_dm = sub.add_parser("daemon", help="Manage macOS launchd background service for `factory-kit serve`")
+    dm_sub = p_dm.add_subparsers(dest="daemon_action", required=True)
+    p_dm_ins = dm_sub.add_parser("install", help="Install and start launchd service")
+    p_dm_ins.add_argument("--host")
+    p_dm_ins.add_argument("--port", type=int)
+    p_dm_ins.add_argument("--database-url")
+    dm_sub.add_parser("uninstall", help="Stop and remove launchd service")
+    dm_sub.add_parser("restart", help="Restart launchd service")
+    dm_sub.add_parser("status", help="Show daemon status and health")
+    p_dm_log = dm_sub.add_parser("logs", help="View daemon stdout/stderr logs")
+    p_dm_log.add_argument("--lines", type=int, default=100)
+    p_dm_log.add_argument("--stream", choices=("stderr", "stdout"), default="stderr")
+    p_dm_log.add_argument("--follow", "-f", action="store_true")
+
+    p_open = sub.add_parser("open", help="Open the running dashboard in default browser")
+    p_open.add_argument("--host")
+    p_open.add_argument("--port", type=int)
+
+    p_hd = sub.add_parser("herdr", help="Herdr sidebar integration helpers")
+    hd_sub = p_hd.add_subparsers(dest="herdr_action", required=True)
+    hd_sub.add_parser("snippet", help="Print ~/.config/herdr/config.toml sidebar snippet")
+    hd_sub.add_parser("status", help="Show Herdr connection and live agent list")
 
     p_st = sub.add_parser("stats", help="Show cross-project job statistics")
     p_st.add_argument("--project")
@@ -1170,6 +1308,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--pytest-workers", help="Pass pytest -n workers")
     p_vf.add_argument("--no-xdist", action="store_true", help="Disable pytest-xdist (-n 0)")
     p_vf.add_argument("--vitest-workers", help="Pass vitest --maxWorkers")
+    p_vf.add_argument("--no-queue", action="store_true", help="Bypass cross-repo Global Verify Queue")
 
     p_ce = sub.add_parser("check-evidence-ready", help="Check whether valid Playwright storageState exists")
     p_ce.add_argument("--project")
@@ -1210,6 +1349,9 @@ DISPATCH = {
     "doctor": cmd_doctor,
     "ingest": cmd_ingest,
     "serve": cmd_serve,
+    "daemon": cmd_daemon,
+    "open": cmd_open,
+    "herdr": cmd_herdr,
     "stats": cmd_stats,
     "list-checks": cmd_list_checks,
     "init-job": cmd_init_job,

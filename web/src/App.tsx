@@ -121,6 +121,18 @@ export const App: React.FC = () => {
     enabled: activeTab === 'analytics' && !allHidden,
   });
 
+  const herdrStatusQuery = useQuery({
+    queryKey: ['herdr-status'],
+    queryFn: api.getHerdrStatus,
+    refetchInterval: 10000,
+  });
+
+  const verifyQueueQuery = useQuery({
+    queryKey: ['verify-queue'],
+    queryFn: api.getVerifyQueue,
+    refetchInterval: 10000,
+  });
+
   const syncMut = useMutation({
     mutationFn: api.syncAll,
     onSuccess: () => void qc.invalidateQueries(),
@@ -160,6 +172,8 @@ export const App: React.FC = () => {
         onSyncAll={() => syncMut.mutate()}
         theme={theme}
         onToggleTheme={toggleTheme}
+        herdrStatus={herdrStatusQuery.data}
+        verifyQueue={verifyQueueQuery.data}
       />
 
       <main className="w-full px-4 py-5 sm:px-6">
@@ -182,14 +196,25 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <>
-            {activeTab === 'board' && <BoardView jobs={jobs} onSelectJob={setSelectedJob} />}
+            {activeTab === 'board' && (
+              <BoardView
+                jobs={jobs}
+                onSelectJob={setSelectedJob}
+                herdrAgents={herdrStatusQuery.data?.agents ?? []}
+                verifyQueue={verifyQueueQuery.data}
+              />
+            )}
             {activeTab === 'checks' && <ChecksView checks={checks} />}
             {activeTab === 'analytics' && <AnalyticsView stats={stats} />}
           </>
         )}
       </main>
 
-      <JobDrawer job={selectedJob} onClose={() => setSelectedJob(null)} />
+      <JobDrawer
+        job={selectedJob}
+        onClose={() => setSelectedJob(null)}
+        herdrAgents={herdrStatusQuery.data?.agents ?? []}
+      />
     </div>
   );
 };

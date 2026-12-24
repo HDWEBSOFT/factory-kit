@@ -1,14 +1,71 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { JobCheckItem, JobDetail, JobSummary, ProjectSummary, StatsResponse } from '../types';
+import type {
+  HerdrStatusResponse,
+  JobAgentResponse,
+  JobCheckItem,
+  JobDetail,
+  JobSummary,
+  ProjectSummary,
+  StatsResponse,
+  VerifyQueueState,
+} from '../types';
+
+let cachedCsrfToken: string | null = null;
+
+async function getCsrfToken(): Promise<string> {
+  if (cachedCsrfToken) return cachedCsrfToken;
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="factory-csrf"]');
+  if (meta?.content) {
+    cachedCsrfToken = meta.content;
+    return cachedCsrfToken;
+  }
+  const res = await fetch('/api/csrf-token');
+  if (res.ok) {
+    const data = (await res.json()) as { token?: string };
+    if (data.token) {
+      cachedCsrfToken = data.token;
+      return cachedCsrfToken;
+    }
+  }
+  return '';
+}
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     const body = await res.text();
+    try {
+      const parsed = JSON.parse(body) as { detail?: string | { message?: string; code?: string } };
+      if (typeof parsed.detail === 'string') {
+        throw new Error(parsed.detail);
+      }
+      if (parsed.detail && typeof parsed.detail === 'object' && parsed.detail.message) {
+        throw new Error(parsed.detail.message);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message && !body.startsWith('{')) {
+        throw err;
+      }
+      if (err instanceof Error && body.startsWith('{') && err.message !== body) {
+        throw err;
+      }
+    }
     throw new Error(`${res.status}: ${body || res.statusText}`);
   }
   return res.json() as Promise<T>;
+}
+
+async function postAuthedJson<T>(url: string, body?: unknown): Promise<T> {
+  const token = await getCsrfToken();
+  return fetchJson<T>(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Factory-Token': token,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
 }
 
 export const api = {
@@ -59,6 +116,29 @@ export const api = {
     return fetchJson<StatsResponse>(`/api/stats?${sp.toString()}`);
   },
   syncAll: () => fetchJson('/api/sync-all', { method: 'POST' }),
+  getHerdrStatus: () => fetchJson<HerdrStatusResponse>('/api/herdr/status'),
+  getVerifyQueue: () => fetchJson<VerifyQueueState>('/api/verify-queue'),
+  getJobAgent: (project: string, jobId: string) =>
+    fetchJson<JobAgentResponse>(`/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent`),
+  bindJobAgent: (project: string, jobId: string, paneId: string | null) =>
+    postAuthedJson<{ job_id: string; runtime: unknown }>(
+      `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent/bind`,
+      { pane_id: paneId },
+    ),
+  promptJobAgent: (project: string, jobId: string, text: string, force = false) =>
+    postAuthedJson<{ ok: boolean; pane_id: string; status_before: string }>(
+      `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent/prompt`,
+      { text, force },
+    ),
+  sendJobAgentKeys: (project: string, jobId: string, keys: string[]) =>
+    postAuthedJson<{ ok: boolean; pane_id: string; keys: string[] }>(
+      `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent/keys`,
+      { keys },
+    ),
+  focusJobAgent: (project: string, jobId: string) =>
+    postAuthedJson<{ ok: boolean; pane_id: string }>(
+      `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent/focus`,
+    ),
 };
 
 export function useBoardStream(): boolean {
@@ -71,6 +151,11 @@ export function useBoardStream(): boolean {
     es.addEventListener('ping', () => setConnected(true));
     es.addEventListener('board.updated', () => {
       void qc.invalidateQueries();
+    });
+    es.addEventListener('runtime.updated', () => {
+      void qc.invalidateQueries({ queryKey: ['herdr-status'] });
+      void qc.invalidateQueries({ queryKey: ['verify-queue'] });
+      void qc.invalidateQueries({ queryKey: ['job-agent'] });
     });
     es.onerror = () => setConnected(false);
     return () => {

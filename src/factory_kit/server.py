@@ -4,34 +4,101 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import json
 import os
+import secrets
 from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from factory_kit import __version__
 from factory_kit.adapters.forge import sync_project
+from factory_kit.adapters.herdr import (
+    HerdrError,
+    focus_agent,
+    herdr_status,
+    list_agents,
+    read_agent_output,
+    report_job_metadata,
+    resolve_agent_for_job,
+    send_keys,
+    send_prompt,
+)
+from factory_kit.config import utc_now_iso
 from factory_kit.db.models import Event, Job, JobCheck, JobReview, Project
 from factory_kit.db.session import create_db_engine, init_db, make_session_factory
 from factory_kit.ingest import (
     ingest_all,
     ingest_project,
     mutate_repo_check,
+    record_repo_agent_event,
     sync_projects_from_config,
+    update_repo_job_runtime,
     verify_all_repo_checks,
 )
+from factory_kit.verify_queue import get_verify_queue_state
 
 
 class CheckNoteBody(BaseModel):
     note: str | None = None
+
+
+class AgentBindBody(BaseModel):
+    pane_id: str | None = None
+
+
+class AgentPromptBody(BaseModel):
+    text: str
+    force: bool = False
+
+
+class AgentKeysBody(BaseModel):
+    keys: list[str]
+
+
+_ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+
+
+def _is_local_host(raw_host: str | None) -> bool:
+    if not raw_host:
+        return False
+    host_only = raw_host.strip().lower()
+    if host_only.startswith("["):
+        end = host_only.find("]")
+        host_only = host_only[1:end] if end != -1 else host_only
+    elif ":" in host_only:
+        host_only = host_only.split(":", 1)[0]
+    return host_only in _ALLOWED_LOCAL_HOSTS
+
+
+def _is_local_origin(raw_origin: str | None) -> bool:
+    if not raw_origin:
+        return True
+    parsed = urlparse(raw_origin)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return (parsed.hostname or "").lower() in _ALLOWED_LOCAL_HOSTS
+
+
+def _enforce_local_mutation(request: Request, expected_token: str) -> None:
+    if not _is_local_host(request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="Disallowed Host header for local agent control")
+    origin = request.headers.get("origin")
+    if origin and not _is_local_origin(origin):
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+    provided = request.headers.get("x-factory-token") or ""
+    if not provided or not hmac.compare_digest(provided, expected_token):
+        raise HTTPException(status_code=403, detail="Missing or invalid X-Factory-Token")
 
 
 def _resolve_web_dist() -> Path | None:
@@ -83,6 +150,7 @@ def _serialize_job(job: Job, project: Project, checks: list[JobCheck] | None = N
         "skipped_gates": json.loads(job.skipped_gates_json),
         "reviews": json.loads(job.reviews_json),
         "history": json.loads(job.history_json),
+        "runtime": json.loads(job.runtime_json) if job.runtime_json else None,
         "open_checks": open_checks,
         "total_checks": len(job_checks),
         "started_at": job.started_at,
@@ -126,10 +194,15 @@ def _parse_csv_slugs(value: str | None) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
 
 
-def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
+def create_app(
+    database_url: str | None = None,
+    watch: bool = True,
+    csrf_token: str | None = None,
+) -> FastAPI:
     engine = create_db_engine(database_url)
     session_factory = make_session_factory(engine)
     subscribers: set[asyncio.Queue[str]] = set()
+    active_csrf_token = csrf_token or secrets.token_urlsafe(32)
 
     def broadcast(event_name: str, payload: dict[str, Any]) -> None:
         msg = f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
@@ -165,6 +238,33 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
             except Exception:
                 await asyncio.sleep(2)
 
+    async def _runtime_watch_loop() -> None:
+        last_digest = ""
+        while True:
+            await asyncio.sleep(3.0)
+            if not subscribers:
+                continue
+            try:
+                herdr = await asyncio.to_thread(herdr_status)
+                queue = await asyncio.to_thread(get_verify_queue_state)
+                summary = {
+                    "herdr_available": herdr.get("available", False),
+                    "agents": [
+                        (a.get("pane_id"), a.get("status"), a.get("focused"))
+                        for a in (herdr.get("agents") or [])
+                    ],
+                    "active": [(e.get("project"), e.get("job_id")) for e in queue.get("active", [])],
+                    "queued": [(e.get("project"), e.get("job_id")) for e in queue.get("queued", [])],
+                }
+                digest = hashlib.sha256(json.dumps(summary, sort_keys=True).encode()).hexdigest()
+                if digest != last_digest:
+                    last_digest = digest
+                    broadcast("runtime.updated", summary)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(2.0)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         init_db(engine)
@@ -172,21 +272,39 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
             ingest_all(session)
             session.commit()
         watcher_task: asyncio.Task[None] | None = None
+        runtime_task: asyncio.Task[None] | None = None
         if watch:
             watcher_task = asyncio.create_task(_watch_loop())
+            runtime_task = asyncio.create_task(_runtime_watch_loop())
         try:
             yield
         finally:
-            if watcher_task is not None:
-                watcher_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await watcher_task
+            for task in (watcher_task, runtime_task):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
     app = FastAPI(title="Factory Kit", version=__version__, lifespan=lifespan)
+    app.state.csrf_token = active_csrf_token
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {"ok": True, "version": __version__}
+
+    @app.get("/api/csrf-token")
+    def get_csrf_token(request: Request) -> dict[str, str]:
+        if not _is_local_host(request.headers.get("host")) or not _is_local_origin(request.headers.get("origin")):
+            raise HTTPException(status_code=403, detail="Disallowed origin")
+        return {"token": active_csrf_token}
+
+    @app.get("/api/herdr/status")
+    def api_herdr_status() -> dict[str, Any]:
+        return herdr_status()
+
+    @app.get("/api/verify-queue")
+    def api_verify_queue() -> dict[str, Any]:
+        return get_verify_queue_state()
 
     @app.get("/api/projects")
     def list_projects() -> dict[str, Any]:
@@ -407,6 +525,187 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
                 await asyncio.sleep(1.0)
 
         return StreamingResponse(generator(), media_type="text/event-stream")
+
+    def _load_job_and_project(session: Any, project_slug: str, job_key: str) -> tuple[Job, Project]:
+        row = session.execute(
+            select(Job, Project)
+            .join(Project, Job.project_id == Project.id)
+            .where(Project.slug == project_slug, Job.job_key == job_key)
+        ).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return row[0], row[1]
+
+    def _require_bound_pane(job: Job) -> str:
+        runtime = json.loads(job.runtime_json) if job.runtime_json else None
+        pane_id = str((runtime or {}).get("pane_id") or "").strip()
+        if not pane_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Job is not bound to a Herdr pane yet. Bind a pane before sending commands.",
+            )
+        return pane_id
+
+    @app.get("/api/jobs/{project_slug}/{job_key}/agent")
+    def get_job_agent(project_slug: str, job_key: str) -> dict[str, Any]:
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            runtime = json.loads(job.runtime_json) if job.runtime_json else None
+            proj_root = Path(proj.root_path)
+            wt = job.worktree
+
+        hst = herdr_status()
+        agents = hst.get("agents") or []
+        resolved = resolve_agent_for_job(
+            runtime=runtime,
+            project_root=proj_root,
+            worktree=wt,
+            agents=agents,
+        )
+        return {
+            "herdr_available": bool(hst.get("available")),
+            "herdr_error": hst.get("error"),
+            "runtime": runtime,
+            **resolved,
+            "available_agents": agents,
+        }
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/agent/bind")
+    def bind_job_agent(
+        project_slug: str,
+        job_key: str,
+        body: AgentBindBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        pane_id = (body.pane_id or "").strip()
+        new_runtime: dict[str, Any] | None = None
+        if pane_id:
+            matched: dict[str, Any] | None = None
+            with contextlib.suppress(HerdrError):
+                matched = next((a for a in list_agents(use_cache=False) if a["pane_id"] == pane_id), None)
+            new_runtime = {
+                "kind": "herdr",
+                "session": "",
+                "workspace_id": (matched or {}).get("workspace_id", ""),
+                "tab_id": (matched or {}).get("tab_id", ""),
+                "pane_id": pane_id,
+                "agent_name": (matched or {}).get("name"),
+                "updated_at": utc_now_iso(),
+            }
+
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            res = update_repo_job_runtime(session, proj, job_key, new_runtime)
+            stage = job.stage
+            rnd = job.round
+            session.commit()
+
+        if pane_id:
+            report_job_metadata(pane_id, project_slug=project_slug, job_id=job_key, stage=stage, round_num=rnd)
+        broadcast("board.updated", {"project": project_slug, "job_id": job_key})
+        return res
+
+    @app.get("/api/jobs/{project_slug}/{job_key}/agent/stream")
+    async def stream_job_agent_output(
+        project_slug: str,
+        job_key: str,
+        lines: int = Query(default=150, ge=20, le=500),
+    ) -> StreamingResponse:
+        with session_factory() as session:
+            job, _proj = _load_job_and_project(session, project_slug, job_key)
+            pane_id = _require_bound_pane(job)
+
+        async def generator():
+            last_hash = ""
+            idle_ticks = 0
+            while True:
+                try:
+                    snap = await asyncio.to_thread(read_agent_output, pane_id, lines=lines)
+                    text = snap.get("text", "")
+                    h = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+                    if h != last_hash:
+                        last_hash = h
+                        idle_ticks = 0
+                        yield f"event: output\ndata: {json.dumps({'pane_id': pane_id, 'text': text, 'truncated': snap.get('truncated', False)})}\n\n"
+                except HerdrError as exc:
+                    yield f"event: error\ndata: {json.dumps({'code': exc.code, 'detail': str(exc)})}\n\n"
+                idle_ticks += 1
+                if idle_ticks % 8 == 0:
+                    yield f"event: ping\ndata: {json.dumps({'pane_id': pane_id})}\n\n"
+                await asyncio.sleep(1.5)
+
+        return StreamingResponse(generator(), media_type="text/event-stream")
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/agent/prompt")
+    def prompt_job_agent(
+        project_slug: str,
+        job_key: str,
+        body: AgentPromptBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            pane_id = _require_bound_pane(job)
+            try:
+                res = send_prompt(pane_id, body.text, force=body.force)
+            except HerdrError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            record_repo_agent_event(
+                session,
+                proj,
+                job_key,
+                "agent.prompted",
+                {"pane_id": pane_id, "preview": body.text.strip()[:120], "force": body.force},
+            )
+            session.commit()
+        broadcast("runtime.updated", {"project": project_slug, "job_id": job_key})
+        return res
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/agent/keys")
+    def send_keys_job_agent(
+        project_slug: str,
+        job_key: str,
+        body: AgentKeysBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            pane_id = _require_bound_pane(job)
+            try:
+                res = send_keys(pane_id, body.keys)
+            except HerdrError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            record_repo_agent_event(
+                session,
+                proj,
+                job_key,
+                "agent.keys_sent",
+                {"pane_id": pane_id, "keys": res["keys"]},
+            )
+            session.commit()
+        broadcast("runtime.updated", {"project": project_slug, "job_id": job_key})
+        return res
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/agent/focus")
+    def focus_job_agent(
+        project_slug: str,
+        job_key: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            pane_id = _require_bound_pane(job)
+            try:
+                res = focus_agent(pane_id)
+            except HerdrError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            record_repo_agent_event(session, proj, job_key, "agent.focused", {"pane_id": pane_id})
+            session.commit()
+        return res
 
     @app.get("/api/checks")
     def list_checks(
@@ -643,7 +942,11 @@ def create_app(database_url: str | None = None, watch: bool = True) -> FastAPI:
                 return FileResponse(target)
             index_file = web_dist / "index.html"
             if index_file.exists():
-                return FileResponse(index_file)
+                html = index_file.read_text(encoding="utf-8")
+                meta_tag = f'<meta name="factory-csrf" content="{active_csrf_token}" />'
+                if "</head>" in html:
+                    html = html.replace("</head>", f"    {meta_tag}\n  </head>", 1)
+                return HTMLResponse(html, headers={"Cache-Control": "no-store"})
             return JSONResponse({"detail": "Dashboard assets not built"}, status_code=404)
 
     return app

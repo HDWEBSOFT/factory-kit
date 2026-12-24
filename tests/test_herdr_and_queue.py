@@ -1,0 +1,175 @@
+"""Tests for Herdr CLI adapter and cross-repo Global Verify Queue."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from factory_kit.adapters import herdr
+from factory_kit.verify_queue import acquire_verify_slot, get_verify_queue_state
+
+
+def _fake_completed(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=["herdr"], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+def test_herdr_context_and_metadata(monkeypatch) -> None:
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w2")
+    monkeypatch.setenv("HERDR_TAB_ID", "w2:t1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:p5")
+
+    ctx = herdr.current_herdr_context()
+    assert ctx is not None
+    assert ctx["pane_id"] == "w2:p5"
+    assert ctx["workspace_id"] == "w2"
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(herdr, "resolve_herdr_binary", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(
+        herdr.subprocess,
+        "run",
+        lambda cmd, **_kw: (calls.append(list(cmd)), _fake_completed("{}") )[1],
+    )
+
+    assert herdr.report_job_metadata("w2:p5", project_slug="hdxpay", job_id="003-shell", stage="build", round_num=2)
+    assert any("--source" in c and "factory-kit" in c and "factory_job=003-shell" in c for c in calls)
+
+    assert herdr.clear_job_metadata("w2:p5")
+    assert any("--clear-token" in c and "--clear-title" in c for c in calls)
+
+
+def test_herdr_notify_stage_transition_dedup(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
+    monkeypatch.setattr(herdr, "resolve_herdr_binary", lambda: "/usr/local/bin/herdr")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        herdr.subprocess,
+        "run",
+        lambda cmd, **_kw: (calls.append(list(cmd)), _fake_completed("{}") )[1],
+    )
+
+    assert herdr.notify_stage_transition("ewebinar", "001-demo", "build", "needs-human", title="Demo") is True
+    assert len(calls) == 1
+    assert "--sound" in calls[0] and "request" in calls[0]
+
+    # Same stage should not notify again
+    assert herdr.notify_stage_transition("ewebinar", "001-demo", "needs-human", "needs-human", title="Demo") is False
+    assert len(calls) == 1
+
+
+def test_herdr_disabled_in_config_skips_binary(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
+    from factory_kit.config import save_global_config
+
+    save_global_config({"herdr": {"enabled": False}, "projects": []})
+    st = herdr.herdr_status()
+    assert st["enabled"] is False
+    assert st["available"] is False
+    assert st["agents"] == []
+
+
+def test_herdr_key_allowlist() -> None:
+    assert herdr.validate_keys(["Y", "Enter", "escape", "ctrl+c"]) == ["y", "enter", "esc", "ctrl+c"]
+    with pytest.raises(herdr.HerdrError) as exc_info:
+        herdr.validate_keys(["rm -rf /"])
+    assert exc_info.value.code == "disallowed_key"
+    with pytest.raises(herdr.HerdrError):
+        herdr.validate_keys([])
+    with pytest.raises(herdr.HerdrError):
+        herdr.validate_keys(["enter"] * 9)
+
+
+def test_herdr_resolve_and_prompt_guards(monkeypatch, tmp_path: Path) -> None:
+    repo = tmp_path / "ewebinar"
+    wt = repo / ".worktrees" / "001-demo"
+    wt.mkdir(parents=True)
+
+    agents = [
+        {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "status": "blocked", "cwd": str(wt), "foreground_cwd": str(wt)},
+        {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "status": "working", "cwd": str(repo), "foreground_cwd": str(repo)},
+        {"pane_id": "w1:p3", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "status": "idle", "cwd": str(repo), "foreground_cwd": str(repo)},
+    ]
+
+    # Inferred by worktree cwd when unbound
+    res_inferred = herdr.resolve_agent_for_job(runtime=None, project_root=repo, worktree=".worktrees/001-demo", agents=agents)
+    assert res_inferred["binding_mode"] == "inferred"
+    assert res_inferred["agent"]["pane_id"] == "w1:p1"
+
+    # Explicit bound match
+    res_bound = herdr.resolve_agent_for_job(runtime={"pane_id": "w1:p2"}, project_root=repo, worktree=".worktrees/001-demo", agents=agents)
+    assert res_bound["binding_mode"] == "bound"
+    assert res_bound["agent"]["pane_id"] == "w1:p2"
+
+    # Stale binding
+    res_stale = herdr.resolve_agent_for_job(runtime={"pane_id": "w9:p9"}, project_root=repo, worktree="", agents=agents)
+    assert res_stale["binding_mode"] == "unbound"
+    assert res_stale["stale_binding"] is True
+
+    # Prompt state guards
+    monkeypatch.setattr(herdr, "resolve_herdr_binary", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(herdr, "list_agents", lambda **_kw: agents)
+    monkeypatch.setattr(herdr.subprocess, "run", lambda cmd, **_kw: _fake_completed(json.dumps({"ok": True})))
+
+    with pytest.raises(herdr.HerdrError) as blocked_err:
+        herdr.send_prompt("w1:p1", "hello")
+    assert blocked_err.value.code == "agent_blocked"
+    assert blocked_err.value.status_code == 409
+
+    with pytest.raises(herdr.HerdrError) as working_err:
+        herdr.send_prompt("w1:p2", "hello", force=False)
+    assert working_err.value.code == "agent_working"
+    assert working_err.value.status_code == 409
+
+    ok_forced = herdr.send_prompt("w1:p2", "hello", force=True)
+    assert ok_forced["ok"] is True
+
+    ok_idle = herdr.send_prompt("w1:p3", "continue")
+    assert ok_idle["ok"] is True
+
+
+def test_global_verify_queue_serializes_slots(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
+    events: list[str] = []
+    first_entered = threading.Event()
+    second_waiting = threading.Event()
+
+    def worker_one() -> None:
+        with acquire_verify_slot("repo-a", "001-a", tmp_path, max_concurrent=1, poll_ms=50) as slot:
+            assert slot == 0
+            events.append("one-start")
+            first_entered.set()
+            second_waiting.wait(timeout=3.0)
+            time.sleep(0.08)
+            events.append("one-end")
+
+    def worker_two() -> None:
+        assert first_entered.wait(timeout=3.0)
+        with acquire_verify_slot(
+            "repo-b",
+            "002-b",
+            tmp_path,
+            max_concurrent=1,
+            poll_ms=50,
+            on_wait=lambda _active: second_waiting.set(),
+        ) as slot:
+            assert slot == 0
+            events.append("two-start")
+            events.append("two-end")
+
+    t1 = threading.Thread(target=worker_one)
+    t2 = threading.Thread(target=worker_two)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert events == ["one-start", "one-end", "two-start", "two-end"]
+    final_state = get_verify_queue_state()
+    assert final_state["active"] == []
+    assert final_state["queued"] == []

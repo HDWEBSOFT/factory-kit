@@ -1,11 +1,26 @@
 import React, { useMemo, useState } from 'react';
 import { ExternalLink, Search, ShieldAlert, CheckCircle2, Clock } from 'lucide-react';
-import type { JobSummary } from '../types';
+import type { HerdrAgentInfo, JobSummary, VerifyQueueState } from '../types';
 import { formatDuration } from '../api/client';
 
 interface BoardViewProps {
   jobs: JobSummary[];
   onSelectJob: (job: JobSummary) => void;
+  herdrAgents?: HerdrAgentInfo[];
+  verifyQueue?: VerifyQueueState;
+}
+
+function agentPillClass(status: string): string {
+  switch (status) {
+    case 'blocked':
+      return 'bg-amber-100 text-amber-800 ring-1 ring-amber-300 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/40';
+    case 'working':
+      return 'bg-indigo-100 text-indigo-700 ring-1 ring-indigo-200 dark:bg-indigo-500/20 dark:text-indigo-300 dark:ring-indigo-500/40';
+    case 'done':
+      return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300';
+    default:
+      return 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400';
+  }
 }
 
 const COLUMNS: Array<{ key: string; title: string; stages: string[] }> = [
@@ -30,9 +45,24 @@ function badgeClass(stage: string): string {
   }
 }
 
-export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob }) => {
+export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAgents = [], verifyQueue }) => {
   const [query, setQuery] = useState('');
   const [decisionFilter, setDecisionFilter] = useState('all');
+
+  const agentByPane = useMemo(() => {
+    const m = new Map<string, HerdrAgentInfo>();
+    for (const ag of herdrAgents) {
+      if (ag.pane_id) m.set(ag.pane_id, ag);
+    }
+    return m;
+  }, [herdrAgents]);
+
+  const queueStateByJob = useMemo(() => {
+    const m = new Map<string, 'active' | 'queued'>();
+    for (const e of verifyQueue?.active ?? []) m.set(`${e.project}:${e.job_id}`, 'active');
+    for (const e of verifyQueue?.queued ?? []) m.set(`${e.project}:${e.job_id}`, 'queued');
+    return m;
+  }, [verifyQueue]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -117,6 +147,24 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob }) => {
                   {job.open_checks > 0 && (
                     <span className="text-amber-700 dark:text-amber-300">{job.open_checks} open checks</span>
                   )}
+                  {(() => {
+                    const paneId = job.runtime?.pane_id;
+                    const ag = paneId ? agentByPane.get(paneId) : undefined;
+                    if (!ag) return null;
+                    return (
+                      <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${agentPillClass(ag.status)}`}>
+                        {(ag.status === 'blocked' || ag.status === 'working') && (
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                        )}
+                        {ag.status}
+                      </span>
+                    );
+                  })()}
+                  {queueStateByJob.get(`${job.project}:${job.id}`) && (
+                    <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
+                      verify {queueStateByJob.get(`${job.project}:${job.id}`)}
+                    </span>
+                  )}
                 </div>
               </button>
             ))}
@@ -169,6 +217,19 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob }) => {
                           {formatDuration(job.active_seconds)}
                         </span>
                         <div className="flex items-center gap-1.5">
+                          {(() => {
+                            const paneId = job.runtime?.pane_id;
+                            const ag = paneId ? agentByPane.get(paneId) : undefined;
+                            if (!ag) return null;
+                            return (
+                              <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${agentPillClass(ag.status)}`}>
+                                {(ag.status === 'blocked' || ag.status === 'working') && (
+                                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                                )}
+                                {ag.status}
+                              </span>
+                            );
+                          })()}
                           {job.open_checks > 0 && (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">
                               {job.open_checks} chk

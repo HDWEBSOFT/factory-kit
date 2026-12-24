@@ -37,6 +37,39 @@ def _toml_quote(val: str) -> str:
     return f'"{escaped}"'
 
 
+def _toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(item) for item in val) + "]"
+    return _toml_quote(str(val))
+
+
+DEFAULT_SERVER_CONFIG: dict[str, Any] = {
+    "host": "127.0.0.1",
+    "port": 8787,
+}
+
+DEFAULT_HERDR_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "binary": "herdr",
+    "session": "",
+    "notify_stages": ["needs-human", "pr-open", "failed"],
+    "notify_verify_fail": True,
+    "notify_position": "bottom-right",
+    "metadata_ttl_ms": 0,
+}
+
+DEFAULT_VERIFY_QUEUE_CONFIG: dict[str, Any] = {
+    "max_concurrent": 1,
+    "queue_poll_ms": 1000,
+}
+
+
 def load_global_config() -> dict[str, Any]:
     cfg_path = get_config_path()
     if not cfg_path.exists():
@@ -48,6 +81,33 @@ def load_global_config() -> dict[str, Any]:
     return data
 
 
+def get_server_config() -> dict[str, Any]:
+    cfg = load_global_config()
+    raw = cfg.get("server")
+    merged = copy.deepcopy(DEFAULT_SERVER_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    return merged
+
+
+def get_herdr_config() -> dict[str, Any]:
+    cfg = load_global_config()
+    raw = cfg.get("herdr")
+    merged = copy.deepcopy(DEFAULT_HERDR_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    return merged
+
+
+def get_verify_queue_config() -> dict[str, Any]:
+    cfg = load_global_config()
+    raw = cfg.get("verify")
+    merged = copy.deepcopy(DEFAULT_VERIFY_QUEUE_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    return merged
+
+
 def save_global_config(cfg: dict[str, Any]) -> Path:
     home = get_home_dir()
     home.mkdir(parents=True, exist_ok=True)
@@ -57,6 +117,15 @@ def save_global_config(cfg: dict[str, Any]) -> Path:
     if db_url:
         lines.append(f"database_url = {_toml_quote(str(db_url))}")
         lines.append("")
+
+    for section_name in ("server", "herdr", "verify"):
+        section = cfg.get(section_name)
+        if isinstance(section, dict) and section:
+            lines.append(f"[{section_name}]")
+            for key, val in section.items():
+                if val is not None:
+                    lines.append(f"{key} = {_toml_value(val)}")
+            lines.append("")
 
     for proj in cfg.get("projects", []):
         lines.append("[[projects]]")

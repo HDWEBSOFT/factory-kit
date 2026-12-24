@@ -17,6 +17,13 @@ from typing import Any
 
 from sqlalchemy import select
 
+from factory_kit.adapters.herdr import (
+    TERMINAL_STAGES,
+    clear_job_metadata,
+    current_herdr_context,
+    notify_stage_transition,
+    report_job_metadata,
+)
 from factory_kit.config import detect_project, load_repo_config, load_repo_policy, utc_now_iso, utc_today_str
 from factory_kit.db.models import Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
@@ -257,6 +264,7 @@ def workflow_init_job(
         idea = {"slug": idea_slug, "n": idea_n, "m": idea_m}
 
     now = utc_now_iso()
+    herdr_ctx = current_herdr_context()
     job = {
         "project": store.project_name,
         "id": job_id,
@@ -272,6 +280,7 @@ def workflow_init_job(
         "decision": None,
         "draft_pr": False,
         "note": "",
+        "runtime": herdr_ctx,
         "started_at": now,
         "stage_entered_at": now,
         "stage_durations": {},
@@ -280,6 +289,14 @@ def workflow_init_job(
         "checks": [],
     }
     store.create_job(job)
+    if herdr_ctx and herdr_ctx.get("pane_id"):
+        report_job_metadata(
+            str(herdr_ctx["pane_id"]),
+            project_slug=store.project_name,
+            job_id=job_id,
+            stage="spec",
+            round_num=0,
+        )
     sync_repo_to_db(root)
     return {
         "id": job_id,
@@ -307,6 +324,7 @@ def workflow_transition(
     store = _load_store(root)
     now_iso = utc_now_iso()
     old_stage_holder: list[str | None] = []
+    herdr_ctx = current_herdr_context()
 
     def mutate(job: dict[str, Any]) -> dict[str, Any]:
         old_stage, _ = set_stage(job, stage, now_iso)
@@ -327,6 +345,8 @@ def workflow_transition(
             skipped = job.setdefault("skipped_gates", [])
             if skip_gate not in skipped:
                 skipped.append(skip_gate)
+        if herdr_ctx:
+            job["runtime"] = herdr_ctx
         job["updated"] = now_iso
         return job
 
@@ -344,6 +364,29 @@ def workflow_transition(
             "job.updated",
             {"stage": stage, "round": updated.get("round"), "skip_gate": skip_gate},
         )
+
+    runtime_info = updated.get("runtime") if isinstance(updated.get("runtime"), dict) else None
+    pane_id = str((runtime_info or {}).get("pane_id") or "")
+    if pane_id:
+        if stage in TERMINAL_STAGES:
+            clear_job_metadata(pane_id)
+        else:
+            report_job_metadata(
+                pane_id,
+                project_slug=store.project_name,
+                job_id=job_id,
+                stage=stage,
+                round_num=int(updated.get("round") or 0),
+            )
+    notify_stage_transition(
+        store.project_name,
+        job_id,
+        old_stage,
+        stage,
+        title=str(updated.get("title") or ""),
+        note=str(updated.get("note") or ""),
+        pr_url=updated.get("pr"),
+    )
     sync_repo_to_db(root)
 
     out: dict[str, Any] = {

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon, Eye, EyeOff, Check } from 'lucide-react';
-import type { ProjectSummary } from '../types';
+import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon, Eye, EyeOff, Check, Terminal, Cpu } from 'lucide-react';
+import type { HerdrStatusResponse, ProjectSummary, VerifyQueueState } from '../types';
 import type { ThemeMode } from '../App';
 
 export type TabKey = 'board' | 'checks' | 'analytics';
@@ -21,6 +21,8 @@ interface HeaderProps {
   onSyncAll: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  herdrStatus?: HerdrStatusResponse;
+  verifyQueue?: VerifyQueueState;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -39,23 +41,34 @@ export const Header: React.FC<HeaderProps> = ({
   onSyncAll,
   theme,
   onToggleTheme,
+  herdrStatus,
+  verifyQueue,
 }) => {
   const [visibilityOpen, setVisibilityOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
   const visibilityRef = useRef<HTMLDivElement | null>(null);
+  const queueRef = useRef<HTMLDivElement | null>(null);
   const hiddenSet = new Set(hiddenProjects);
+  const activeVerifyCount = verifyQueue?.active.length ?? 0;
+  const queuedVerifyCount = verifyQueue?.queued.length ?? 0;
+  const blockedAgentsCount = (herdrStatus?.agents ?? []).filter((a) => a.status === 'blocked').length;
 
   useEffect(() => {
-    if (!visibilityOpen) return;
+    if (!visibilityOpen && !queueOpen) return;
 
     const handleMouseDown = (e: MouseEvent) => {
       if (visibilityRef.current && !visibilityRef.current.contains(e.target as Node)) {
         setVisibilityOpen(false);
+      }
+      if (queueRef.current && !queueRef.current.contains(e.target as Node)) {
+        setQueueOpen(false);
       }
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setVisibilityOpen(false);
+        setQueueOpen(false);
       }
     };
 
@@ -65,7 +78,7 @@ export const Header: React.FC<HeaderProps> = ({
       document.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [visibilityOpen]);
+  }, [visibilityOpen, queueOpen]);
 
   return (
     <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white/90 backdrop-blur dark:border-zinc-800/80 dark:bg-zinc-950/90">
@@ -202,6 +215,76 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {herdrStatus && herdrStatus.enabled !== false && (
+            <span
+              title={
+                herdrStatus.available
+                  ? `${herdrStatus.version || 'Herdr'} connected (${herdrStatus.agents.length} live agents)`
+                  : herdrStatus.error || 'Herdr offline'
+              }
+              className={`hidden items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium xl:inline-flex ${
+                blockedAgentsCount > 0
+                  ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300'
+                  : herdrStatus.available
+                    ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300'
+                    : 'border-zinc-200 bg-zinc-50 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-500'
+              }`}
+            >
+              <Terminal className="h-3 w-3" />
+              {herdrStatus.available
+                ? blockedAgentsCount > 0
+                  ? `Herdr · ${blockedAgentsCount} blocked`
+                  : `Herdr · ${herdrStatus.agents.length}`
+                : 'Herdr offline'}
+            </span>
+          )}
+
+          {activeVerifyCount + queuedVerifyCount > 0 && verifyQueue && (
+            <div ref={queueRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setQueueOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-300"
+              >
+                <Cpu className="h-3 w-3 animate-pulse" />
+                Verify: {activeVerifyCount}/{verifyQueue.max_concurrent}
+                {queuedVerifyCount > 0 ? ` · ${queuedVerifyCount} queued` : ''}
+              </button>
+              {queueOpen && (
+                <div className="absolute right-0 top-full z-40 mt-2 w-72 rounded-xl border border-zinc-200 bg-white p-3 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-zinc-800 dark:text-zinc-200">Global Verify Queue</span>
+                    <span className="font-mono text-[10px] text-zinc-500">max {verifyQueue.max_concurrent}</span>
+                  </div>
+                  {verifyQueue.active.length > 0 && (
+                    <div className="mb-2 space-y-1">
+                      <div className="text-[10px] font-semibold uppercase text-emerald-600 dark:text-emerald-400">
+                        Running
+                      </div>
+                      {verifyQueue.active.map((e) => (
+                        <div key={e.token} className="rounded bg-zinc-50 px-2 py-1 font-mono text-[11px] dark:bg-zinc-950">
+                          [{e.project}] {e.job_id}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {verifyQueue.queued.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase text-amber-600 dark:text-amber-400">
+                        Queued
+                      </div>
+                      {verifyQueue.queued.map((e) => (
+                        <div key={e.token} className="rounded bg-zinc-50 px-2 py-1 font-mono text-[11px] dark:bg-zinc-950">
+                          [{e.project}] {e.job_id}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <nav className="flex items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-100/80 p-1 dark:border-zinc-800 dark:bg-zinc-900/70">
             <button
               onClick={() => onSelectTab('board')}
