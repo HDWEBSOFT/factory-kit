@@ -188,6 +188,7 @@ def sync_projects_from_config(session: Session) -> list[Project]:
         name = str(entry.get("name") or detected.get("name") or slug)
         policy = load_repo_policy(root, stack_hint=stack) if root.exists() else {}
 
+        policy_str = json.dumps(policy)
         proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
         if proj is None:
             proj = Project(
@@ -197,20 +198,29 @@ def sync_projects_from_config(session: Session) -> list[Project]:
                 stack=stack,
                 forge=forge,
                 base_branch=base_branch,
-                policy_json=json.dumps(policy),
+                policy_json=policy_str,
                 created_at=now,
                 updated_at=now,
             )
             session.add(proj)
             session.flush()
         else:
-            proj.name = name
-            proj.root_path = str(root)
-            proj.stack = stack
-            proj.forge = forge
-            proj.base_branch = base_branch
-            proj.policy_json = json.dumps(policy)
-            proj.updated_at = now
+            changed = (
+                proj.name != name
+                or proj.root_path != str(root)
+                or proj.stack != stack
+                or proj.forge != forge
+                or proj.base_branch != base_branch
+                or proj.policy_json != policy_str
+            )
+            if changed:
+                proj.name = name
+                proj.root_path = str(root)
+                proj.stack = stack
+                proj.forge = forge
+                proj.base_branch = base_branch
+                proj.policy_json = policy_str
+                proj.updated_at = now
         projects.append(proj)
 
     return projects

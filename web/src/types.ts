@@ -201,3 +201,22 @@ export interface StatsResponse {
   }>;
   escalation_triggers: Array<{ trigger: string; count: number }>;
 }
+
+export interface SearchHit {
+  project: string;
+  project_name: string;
+  job_id: string;
+  job_title: string;
+  stage: string;
+  rel_path: string;
+  size_bytes: number;
+  truncated: boolean;
+  snippet: string;
+}
+
+export interface SearchResponse {
+  query: string;
+  backend: 'fts5' | 'like' | 'none' | string;
+  total: number;
+  results: SearchHit[];
+}

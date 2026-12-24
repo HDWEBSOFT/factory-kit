@@ -74,6 +74,7 @@ class TrackerTask:
     status: str | None = None
     parent_id: str | None = None
     markdown_description: str = ""
+    pm_description: str = ""
 
 
 @dataclass(slots=True)
@@ -98,6 +99,25 @@ def render_managed_block(body_md: str, *, include_html_comments: bool = True) ->
     if include_html_comments:
         return f"{MANAGED_BEGIN_COMMENT}\n{inner}\n{MANAGED_END_COMMENT}"
     return inner
+
+
+def strip_managed_block(existing_md: str | None) -> str:
+    """Return user/PM-authored markdown with any factory-kit managed block removed."""
+    existing = (existing_md or "").replace("\r\n", "\n")
+    if not existing.strip():
+        return ""
+    m_comment = _COMMENT_SPAN_RE.search(existing)
+    if m_comment:
+        before = existing[: m_comment.start()].rstrip()
+        after = existing[m_comment.end() :].lstrip("\n")
+        return "\n\n".join(p for p in (before, after) if p).strip()
+    m_start = _VISIBLE_START_RE.search(existing)
+    if m_start:
+        before = existing[: m_start.start()].rstrip()
+        m_end = _VISIBLE_END_RE.search(existing, pos=m_start.end())
+        after = existing[m_end.end() :].lstrip("\n") if m_end else ""
+        return "\n\n".join(p for p in (before, after) if p).strip()
+    return existing.strip()
 
 
 def merge_managed_block(existing_md: str | None, managed_block: str) -> str:

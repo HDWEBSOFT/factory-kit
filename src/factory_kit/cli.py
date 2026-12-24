@@ -55,11 +55,14 @@ from factory_kit.ingest import (
     ingest_project,
     sync_projects_from_config,
 )
+from factory_kit.search import search_artifacts
 from factory_kit.tracker_sync import (
     discover_project_tracker_lists,
     get_project_tracker_status,
     inspect_project_tracker,
     link_entity_to_tracker,
+    pull_ticket_to_factory,
+    set_project_tracker_mode,
     sync_project_tracker,
 )
 from factory_kit.verify_queue import acquire_verify_slot, get_verify_queue_state
@@ -922,10 +925,22 @@ def cmd_tracker(args: argparse.Namespace) -> int:
         proj = _resolve_project_from_cwd(session, args.project, explicit_root=args.root)
         if action == "status":
             out = get_project_tracker_status(session, proj)
+        elif action == "mode":
+            out = set_project_tracker_mode(session, proj, args.sync_mode)
         elif action == "discover":
             out = discover_project_tracker_lists(proj, workspace_id=args.workspace_id)
         elif action == "inspect":
             out = inspect_project_tracker(proj)
+        elif action == "pull":
+            pull_mode = "preview" if args.dry_run else ("backlog" if args.backlog else "init-job")
+            out = pull_ticket_to_factory(
+                session,
+                proj,
+                args.ticket,
+                mode=pull_mode,
+                slug=args.slug,
+                dry_run=bool(args.dry_run),
+            )
         elif action == "sync":
             out = sync_project_tracker(
                 session,
@@ -959,6 +974,20 @@ def cmd_tracker(args: argparse.Namespace) -> int:
             raise ValueError(f"Unknown tracker action '{action}'")
     print(json.dumps(out, indent=2))
     return 0 if int(out.get("error_count", 0)) == 0 else 1
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    engine = create_db_engine()
+    init_db(engine)
+    with session_scope(engine) as session:
+        out = search_artifacts(
+            session,
+            args.query,
+            project=args.project,
+            limit=int(args.limit),
+        )
+    print(json.dumps(out, indent=2))
+    return 0
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -1388,12 +1417,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_st = tr_sub.add_parser("status", help="Show tracker configuration and link counts for a project")
     p_tr_st.add_argument("--project")
 
+    p_tr_md = tr_sub.add_parser("mode", help="Switch tracker sync_mode between auto and manual")
+    p_tr_md.add_argument("sync_mode", choices=("auto", "manual"))
+    p_tr_md.add_argument("--project")
+
     p_tr_di = tr_sub.add_parser("discover", help="Read-only discovery of remote tracker lists/boards and statuses")
     p_tr_di.add_argument("--project")
     p_tr_di.add_argument("--workspace-id")
 
     p_tr_in = tr_sub.add_parser("inspect", help="Inspect remote tracker list/board and print valid status names")
     p_tr_in.add_argument("--project")
+
+    p_tr_pl = tr_sub.add_parser("pull", help="Pull a ClickUp/Monday ticket into a new factory job (or backlog)")
+    p_tr_pl.add_argument("ticket", help="ClickUp/Monday task URL or external ID")
+    p_tr_pl.add_argument("--project")
+    p_tr_pl.add_argument("--slug", help="Override generated job slug")
+    p_tr_pl.add_argument("--backlog", action="store_true", help="Append to factory/backlog.md instead of init-job")
+    p_tr_pl.add_argument("--dry-run", action="store_true", help="Preview extracted ticket markdown without writing")
 
     p_tr_sy = tr_sub.add_parser("sync", help="Sync ADR parent tasks and slice/standalone job specs to tracker")
     p_tr_sy.add_argument("--project")
@@ -1458,6 +1498,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gd = sub.add_parser("guard", help="Run PreToolUse guardrail hook from stdin")
     p_gd.add_argument("--runtime", choices=("auto", "claude", "antigravity"), default="auto")
+
+    p_se = sub.add_parser("search", help="Full-text search across persisted job artifacts (SQLite FTS5)")
+    p_se.add_argument("query", help="Search keywords or quoted phrases")
+    p_se.add_argument("--project", help="Restrict search to one project slug")
+    p_se.add_argument("--limit", type=int, default=20)
     return parser
 
 
@@ -1488,6 +1533,7 @@ DISPATCH = {
     "check-known-failures": cmd_check_known_failures,
     "sync": cmd_sync,
     "tracker": cmd_tracker,
+    "search": cmd_search,
     "verify": cmd_verify,
     "check-evidence-ready": cmd_check_evidence_ready,
     "lock-acquire": cmd_lock_acquire,

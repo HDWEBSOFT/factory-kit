@@ -513,10 +513,23 @@ class MondayAdapter(TrackerAdapter):
         parent = item.get("parent_item") if isinstance(item.get("parent_item"), dict) else None
         parent_id = str(parent["id"]) if parent and parent.get("id") else None
         managed_body = ""
+        pm_updates: list[str] = []
         for upd in item.get("updates") or []:
-            if isinstance(upd, dict) and _is_managed_update(str(upd.get("body") or "")):
-                managed_body = str(upd.get("body") or "")
-                break
+            if not isinstance(upd, dict):
+                continue
+            body_html = str(upd.get("body") or "")
+            if _is_managed_update(body_html):
+                if not managed_body:
+                    managed_body = body_html
+                continue
+            plain = str(upd.get("text_body") or "").strip()
+            if not plain and body_html.strip():
+                plain = html.unescape(re.sub(r"<[^>]+>", " ", body_html))
+                plain = re.sub(r"[ \t]+", " ", plain).strip()
+            if plain:
+                pm_updates.append(plain)
+        # Monday returns newest updates first; reverse so intake reads chronologically
+        pm_updates.reverse()
         return TrackerTask(
             external_id=str(item["id"]),
             url=str(item.get("url")) if item.get("url") else None,
@@ -524,6 +537,7 @@ class MondayAdapter(TrackerAdapter):
             status=status_text,
             parent_id=parent_id,
             markdown_description=managed_body,
+            pm_description="\n\n---\n\n".join(pm_updates),
         )
 
     def _upsert_managed_update(self, item_id: str, html_body: str, existing_updates: list[dict[str, Any]] | None = None) -> None:

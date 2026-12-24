@@ -10,9 +10,10 @@ interface JobDrawerProps {
   job: JobSummary | null;
   onClose: () => void;
   herdrAgents?: HerdrAgentInfo[];
+  initialTarget?: { tab: DrawerTab; artifact?: string } | null;
 }
 
-type DrawerTab = 'overview' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'artifacts' | 'checks';
+export type DrawerTab = 'overview' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'artifacts' | 'checks';
 
 const DRAWER_WIDTH_STORAGE_KEY = 'factory-kit-drawer-width';
 const DEFAULT_DRAWER_WIDTH = 768;
@@ -50,7 +51,7 @@ function saveDrawerWidth(width: number): void {
   }
 }
 
-export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents = [] }) => {
+export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents = [], initialTarget = null }) => {
   const qc = useQueryClient();
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [selectedReview, setSelectedReview] = useState<string>('');
@@ -155,6 +156,17 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     },
   });
 
+  const trackerModeMut = useMutation({
+    mutationFn: (nextMode: 'auto' | 'manual') => api.setTrackerMode(job!.project, nextMode),
+    onSuccess: (res) => {
+      setTrackerFeedback(`Sync mode switched to ${res.sync_mode}`);
+      void qc.invalidateQueries();
+    },
+    onError: (err) => {
+      setTrackerFeedback(err instanceof Error ? err.message : 'Failed to change sync mode');
+    },
+  });
+
   useEffect(() => {
     setSelectedReview('');
     setSelectedArtifact('');
@@ -164,7 +176,17 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     setShowLinkInput(false);
     setLinkTaskId('');
     setTrackerFeedback(null);
-  }, [job?.project, job?.id]);
+    if (initialTarget) {
+      setTab(initialTarget.tab);
+      if (initialTarget.artifact) {
+        if (initialTarget.tab === 'reviews') {
+          setSelectedReview(initialTarget.artifact);
+        } else if (initialTarget.tab === 'artifacts') {
+          setSelectedArtifact(initialTarget.artifact);
+        }
+      }
+    }
+  }, [job?.project, job?.id, initialTarget]);
 
   useEffect(() => {
     if (!detail) return;
@@ -510,6 +532,23 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                         )}
                       </div>
                       <div className="flex items-center gap-1.5">
+                        {detail?.tracker_config && detail.tracker_config.provider !== 'none' && (
+                          <button
+                            type="button"
+                            disabled={trackerModeMut.isPending}
+                            onClick={() =>
+                              trackerModeMut.mutate(detail.tracker_config!.sync_mode === 'auto' ? 'manual' : 'auto')
+                            }
+                            title="Toggle tracker sync mode between Auto and Manual"
+                            className={`rounded border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                              detail.tracker_config.sync_mode === 'auto'
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                : 'border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            {detail.tracker_config.sync_mode === 'auto' ? 'Auto' : 'Manual'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setShowLinkInput((v) => !v)}

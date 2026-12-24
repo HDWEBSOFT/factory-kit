@@ -47,10 +47,12 @@ from factory_kit.ingest import (
     update_repo_job_runtime,
     verify_all_repo_checks,
 )
+from factory_kit.search import search_artifacts
 from factory_kit.tracker_sync import (
     get_project_tracker_status,
     inspect_project_tracker,
     link_entity_to_tracker,
+    set_project_tracker_mode,
     sync_project_tracker,
 )
 from factory_kit.verify_queue import get_verify_queue_state
@@ -85,6 +87,10 @@ class TrackerLinkBody(BaseModel):
     external_id: str
     url: str | None = None
     parent_external_id: str | None = None
+
+
+class TrackerModeBody(BaseModel):
+    sync_mode: str
 
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
@@ -334,17 +340,31 @@ def create_app(
             except Exception:
                 await asyncio.sleep(2.0)
 
+    async def _initial_ingest_and_watch() -> None:
+        def _run_initial_ingest() -> list[dict[str, Any]]:
+            with session_factory() as session:
+                res = ingest_all(session)
+                session.commit()
+                return res
+
+        with contextlib.suppress(Exception):
+            sync_res = await asyncio.to_thread(_run_initial_ingest)
+            broadcast("board.updated", {"initial_ingest": True, "ingested": sync_res})
+        await _watch_loop()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         init_db(engine)
-        with session_factory() as session:
-            ingest_all(session)
-            session.commit()
         watcher_task: asyncio.Task[None] | None = None
         runtime_task: asyncio.Task[None] | None = None
         if watch:
-            watcher_task = asyncio.create_task(_watch_loop())
+            # Non-blocking startup so /api/health responds immediately while ingesting in background
+            watcher_task = asyncio.create_task(_initial_ingest_and_watch())
             runtime_task = asyncio.create_task(_runtime_watch_loop())
+        else:
+            with session_factory() as session:
+                ingest_all(session)
+                session.commit()
         try:
             yield
         finally:
@@ -452,6 +472,39 @@ def create_app(
             if proj is None:
                 raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
             return get_project_tracker_status(session, proj)
+
+    @app.post("/api/projects/{slug}/tracker/mode")
+    def api_tracker_mode(slug: str, body: TrackerModeBody, request: Request) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            proj = session.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none()
+            if proj is None:
+                raise HTTPException(status_code=404, detail=f"Project '{slug}' not found")
+            try:
+                res = set_project_tracker_mode(session, proj, body.sync_mode)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except TrackerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            session.commit()
+        broadcast("board.updated", {"project": slug, "tracker_mode": res.get("sync_mode")})
+        return res
+
+    @app.get("/api/search")
+    def api_search(
+        q: str = Query(default=""),
+        project: str | None = Query(default=None),
+        exclude: str | None = Query(default=None),
+        limit: int = Query(default=25, ge=1, le=100),
+    ) -> dict[str, Any]:
+        with session_factory() as session:
+            return search_artifacts(
+                session,
+                q,
+                project=project,
+                exclude=_parse_csv_slugs(exclude),
+                limit=limit,
+            )
 
     @app.get("/api/projects/{slug}/tracker/inspect")
     def api_tracker_inspect(slug: str) -> dict[str, Any]:

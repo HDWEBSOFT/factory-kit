@@ -6,8 +6,9 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { BoardView } from './components/BoardView';
 import { ChecksView } from './components/ChecksView';
 import { Header, type TabKey } from './components/Header';
-import { JobDrawer } from './components/JobDrawer';
-import type { JobSummary } from './types';
+import { JobDrawer, type DrawerTab } from './components/JobDrawer';
+import { SearchModal } from './components/SearchModal';
+import type { JobSummary, SearchHit } from './types';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -40,6 +41,8 @@ export const App: React.FC = () => {
   const [hiddenProjects, setHiddenProjects] = useState<string[]>(loadHiddenProjects);
   const [activeTab, setActiveTab] = useState<TabKey>('board');
   const [selectedJob, setSelectedJob] = useState<JobSummary | null>(null);
+  const [drawerTarget, setDrawerTarget] = useState<{ tab: DrawerTab; artifact?: string } | null>(null);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [theme, setTheme] = useState<ThemeMode>(() =>
     document.documentElement.classList.contains('dark') ? 'dark' : 'light',
   );
@@ -154,6 +157,42 @@ export const App: React.FC = () => {
     };
   }, [allHidden, statsQuery.data, hiddenSet]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleSelectSearchHit = useCallback(
+    (hit: SearchHit) => {
+      const targetTab: DrawerTab =
+        hit.rel_path === 'spec.md'
+          ? 'spec'
+          : hit.rel_path === 'build.md'
+            ? 'build'
+            : hit.rel_path === 'verify.md'
+              ? 'verify'
+              : hit.rel_path.startsWith('round-') && hit.rel_path.endsWith('.md')
+                ? 'reviews'
+                : 'artifacts';
+      setDrawerTarget({ tab: targetTab, artifact: hit.rel_path });
+      const existing = jobs.find((j) => j.project === hit.project && j.id === hit.job_id);
+      if (existing) {
+        setSelectedJob(existing);
+      } else {
+        void api.getJobDetail(hit.project, hit.job_id).then((detail) => {
+          setSelectedJob(detail);
+        });
+      }
+    },
+    [jobs],
+  );
+
   return (
     <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <Header
@@ -174,6 +213,7 @@ export const App: React.FC = () => {
         onToggleTheme={toggleTheme}
         herdrStatus={herdrStatusQuery.data}
         verifyQueue={verifyQueueQuery.data}
+        onOpenSearch={() => setSearchOpen(true)}
       />
 
       <main className="w-full px-4 py-5 sm:px-6">
@@ -199,7 +239,10 @@ export const App: React.FC = () => {
             {activeTab === 'board' && (
               <BoardView
                 jobs={jobs}
-                onSelectJob={setSelectedJob}
+                onSelectJob={(j) => {
+                  setDrawerTarget(null);
+                  setSelectedJob(j);
+                }}
                 herdrAgents={herdrStatusQuery.data?.agents ?? []}
                 verifyQueue={verifyQueueQuery.data}
               />
@@ -212,8 +255,20 @@ export const App: React.FC = () => {
 
       <JobDrawer
         job={selectedJob}
-        onClose={() => setSelectedJob(null)}
+        initialTarget={drawerTarget}
+        onClose={() => {
+          setSelectedJob(null);
+          setDrawerTarget(null);
+        }}
         herdrAgents={herdrStatusQuery.data?.agents ?? []}
+      />
+
+      <SearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        selectedProject={effectiveProject}
+        excludeProjects={effectiveExclude}
+        onSelectHit={handleSelectSearchHit}
       />
     </div>
   );

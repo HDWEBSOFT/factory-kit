@@ -23,6 +23,10 @@ The session running this skill is **the orchestrator**. Run every board/lifecycl
    - **If `auto_ready: true`** or `--ready`: print assumptions, run `factory-kit transition <job-id> --stage build --round 1 --skip-gate spec-review-auto-ready` (or `spec-review-ready-flag`), and run **Build (start)**.
    - **Otherwise:** run `factory-kit transition <job-id> --stage spec-review`. Tell the user the spec path, `ac_count`, and every item under `Assumptions / questions` verbatim. End with `/factory ready <job-id>` or `/factory revise <job-id> <note>`. Stop.
 
+### `/factory from-ticket <ClickUp|Monday URL or ID>`
+1. Run `factory-kit tracker pull "<url-or-id>"` to fetch the ticket (0 LLM tokens), write `JOB/feature.md`, initialize the job, and auto-link its external ticket ID. Capture `{job_id, job: {job_dir, branch, worktree}}`.
+2. Proceed directly to **Spec** (step 2 of `/factory <feature>`) and **Spec Gate** using that job.
+
 ### `/factory revise <job-id> <note>`
 Only for `spec-review`. Append dated note to `JOB/spec-notes.md`, snapshot `JOB/spec.md` → `JOB/spec.v<n>.md`, run `factory-kit transition <job-id> --stage spec`, re-run `factory-spec-writer` (revision mode), and re-run **Spec Gate**.
 

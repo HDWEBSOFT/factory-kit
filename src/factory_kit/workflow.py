@@ -239,6 +239,7 @@ def workflow_init_job(
     feature_file: str | None = None,
     feature: str | None = None,
     ui: bool = False,
+    sync_db: bool = True,
 ) -> dict[str, Any]:
     clean_slug = re.sub(r"[^a-z0-9-]+", "-", slug.strip().lower()).strip("-")
     if not clean_slug:
@@ -298,7 +299,8 @@ def workflow_init_job(
             stage="spec",
             round_num=0,
         )
-    sync_repo_to_db(root)
+    if sync_db:
+        sync_repo_to_db(root)
     return {
         "id": job_id,
         "job_dir": str(job_dir),

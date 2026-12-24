@@ -7,6 +7,8 @@ import type {
   JobDetail,
   JobSummary,
   ProjectSummary,
+  ProjectTrackerStatus,
+  SearchResponse,
   StatsResponse,
   VerifyQueueState,
 } from '../types';
@@ -153,6 +155,18 @@ export const api = {
       `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/tracker/link`,
       { external_id: externalId, url: url || null },
     ),
+  setTrackerMode: (project: string, syncMode: 'auto' | 'manual') =>
+    postAuthedJson<ProjectTrackerStatus>(
+      `/api/projects/${encodeURIComponent(project)}/tracker/mode`,
+      { sync_mode: syncMode },
+    ),
+  searchArtifacts: (params: { q: string; project?: string; exclude?: string[]; limit?: number }) => {
+    const sp = new URLSearchParams({ q: params.q });
+    if (params.project && params.project !== 'all') sp.set('project', params.project);
+    if (params.exclude && params.exclude.length > 0) sp.set('exclude', params.exclude.join(','));
+    if (params.limit) sp.set('limit', String(params.limit));
+    return fetchJson<SearchResponse>(`/api/search?${sp.toString()}`);
+  },
 };
 
 export function useBoardStream(): boolean {

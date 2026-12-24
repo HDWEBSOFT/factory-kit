@@ -155,7 +155,8 @@ base_branch = "origin/dev"
 | `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
 | `factory-kit verify <job_id> --worktree <path>` | Run stack-aware verification through the cross-repo Global Verify Queue |
 | `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod\|snippet>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
-| `factory-kit tracker <status\|discover\|inspect\|sync\|link\|link-adr>` | Sync ADRs and job specs with external ticket trackers (ClickUp, Monday) |
+| `factory-kit tracker <status\|mode\|discover\|inspect\|pull\|sync\|link\|link-adr>` | Pull tickets (`from-ticket`), toggle `auto`/`manual`, and sync ADRs & specs (ClickUp, Monday) |
+| `factory-kit search "<query>" [--project <slug>]` | Full-text search across all persisted job artifacts via SQLite FTS5 (also `Cmd+K` in Dashboard) |
 
 ## Ticket Tracker Sync (ClickUp & Monday.com)
 
@@ -224,11 +225,13 @@ token = "pk_..."
 token = "eyJ..."
 ```
 
-Then discover boards/lists, inspect valid statuses, preview with `--dry-run`, and sync:
+Then discover boards/lists, inspect valid statuses, preview with `--dry-run`, pull an existing ticket, or sync:
 
 ```bash
 factory-kit tracker discover --project <slug>
 factory-kit tracker inspect --project <slug>
+factory-kit tracker mode manual --project <slug>           # or: auto
+factory-kit tracker pull "https://app.clickup.com/t/<id>"  # or Monday pulse URL -> init-job + auto-link
 factory-kit tracker sync --project <slug> --active-only --dry-run
 factory-kit tracker sync --project <slug> --job <job-id>
 ```

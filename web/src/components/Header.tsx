@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon, Eye, EyeOff, Check, Terminal, Cpu } from 'lucide-react';
+import { Activity, CheckSquare, BarChart3, RefreshCw, Sun, Moon, Eye, EyeOff, Check, Terminal, Cpu, Search } from 'lucide-react';
 import type { HerdrStatusResponse, ProjectSummary, VerifyQueueState } from '../types';
 import type { ThemeMode } from '../App';
 
@@ -23,6 +23,7 @@ interface HeaderProps {
   onToggleTheme: () => void;
   herdrStatus?: HerdrStatusResponse;
   verifyQueue?: VerifyQueueState;
+  onOpenSearch: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -43,6 +44,7 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   herdrStatus,
   verifyQueue,
+  onOpenSearch,
 }) => {
   const [visibilityOpen, setVisibilityOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -325,6 +327,19 @@ export const Header: React.FC<HeaderProps> = ({
               Analytics
             </button>
           </nav>
+
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            title="Search artifacts across projects (Cmd+K)"
+            className="flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Search</span>
+            <kbd className="rounded border border-zinc-200 bg-zinc-50 px-1 py-0.5 font-mono text-[10px] text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400">
+              ⌘K
+            </kbd>
+          </button>
 
           <button
             onClick={onSyncAll}
