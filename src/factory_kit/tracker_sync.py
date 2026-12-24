@@ -186,6 +186,7 @@ def _render_adr_parent_body(
     adr: ResolvedAdr,
     sibling_jobs: list[dict[str, Any]],
     expected_total: int,
+    include_html_comments: bool = True,
 ) -> str:
     merged_cnt = sum(1 for j in sibling_jobs if j.get("stage") == "merged")
     total_cnt = max(expected_total, len(sibling_jobs))
@@ -215,7 +216,7 @@ def _render_adr_parent_body(
         sections.append("\n".join(rows))
 
     sections.append(f"### Architecture Decision Record\n\n{adr.content}")
-    return render_managed_block("\n\n".join(sections))
+    return render_managed_block("\n\n".join(sections), include_html_comments=include_html_comments)
 
 
 def _render_job_body(
@@ -226,6 +227,7 @@ def _render_job_body(
     adr: ResolvedAdr | None,
     include_adr_inline: bool,
     include_spec: bool,
+    include_html_comments: bool = True,
 ) -> str:
     job_id = str(job.get("id") or "")
     stage = str(job.get("stage") or "spec")
@@ -269,7 +271,7 @@ def _render_job_body(
     if include_spec and spec_md:
         sections.append(f"### Specification\n\n{spec_md}")
 
-    return render_managed_block("\n\n".join(sections))
+    return render_managed_block("\n\n".join(sections), include_html_comments=include_html_comments)
 
 
 def _payload_sha(
@@ -830,6 +832,7 @@ def sync_project_tracker(
     collapse_single = bool(cfg.get("collapse_single_slice", True))
     sync_spec = bool(cfg.get("sync_spec", True))
     sync_adr = bool(cfg.get("sync_adr", True))
+    include_html_comments = adapter.supports_html_comments if adapter is not None else (provider != "clickup")
     base_tags = [str(t).strip() for t in (cfg.get("tags") or []) if str(t).strip()]
     stage_map = cfg.get("stage_map") if isinstance(cfg.get("stage_map"), dict) else {}
     adr_stage_map = cfg.get("adr_stage_map") if isinstance(cfg.get("adr_stage_map"), dict) else {}
@@ -863,6 +866,7 @@ def sync_project_tracker(
                     adr=adr,
                     sibling_jobs=siblings,
                     expected_total=idea_m,
+                    include_html_comments=include_html_comments,
                 )
                 adr_tags = list(dict.fromkeys([*base_tags, "adr"]))
                 try:
@@ -915,6 +919,7 @@ def sync_project_tracker(
             adr=adr,
             include_adr_inline=is_collapsed_single,
             include_spec=sync_spec,
+            include_html_comments=include_html_comments,
         )
         try:
             job_res = _sync_single_entity(

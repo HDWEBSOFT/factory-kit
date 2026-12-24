@@ -23,6 +23,7 @@ class ClickUpAdapter(TrackerAdapter):
     """ClickUp API v2 client supporting ADR parent tasks and slice subtasks."""
 
     provider = "clickup"
+    supports_html_comments = False
 
     def __init__(
         self,

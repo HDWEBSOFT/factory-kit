@@ -213,6 +213,23 @@ def test_merge_managed_block_preserves_pm_text_even_when_clickup_strips_comments
     assert merged_v2.count("## Factory Kit Sync") == 1
 
 
+    # Also verify ClickUp's real escaped HTML comment format + spaced horizontal rules (* * *)
+    clickup_escaped = (
+        f"{pm_intro}\n\n\\\\\n\n\\<!-- factory-kit:begin -->\n\n* * *\n\n"
+        "## Factory Kit Sync\n\nOld body\n\n* * *\n\n_End of factory-kit sync_\n"
+        "\\<!-- factory-kit:end -->\n\nPM footnote."
+    )
+    block_v3 = render_managed_block("Stage: `merged`\n\n### Specification\nAC1: Clean", include_html_comments=False)
+    merged_v3 = merge_managed_block(clickup_escaped, block_v3)
+    assert "Customer asked for lead transfers." in merged_v3
+    assert "PM footnote." in merged_v3
+    assert "<!--" not in merged_v3
+    assert "\\\\" not in merged_v3
+    assert "AC1: Clean" in merged_v3
+    assert "Old body" not in merged_v3
+    assert merged_v3.count("## Factory Kit Sync") == 1
+
+
 def test_clickup_sync_multi_slice_single_slice_and_standalone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

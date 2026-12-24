@@ -13,18 +13,18 @@ MANAGED_HEADING = "## Factory Kit Sync"
 MANAGED_FOOTER_TEXT = "End of factory-kit sync"
 
 _COMMENT_SPAN_RE = re.compile(
-    r"<!--\s*factory-kit:begin\s*-->.*?<!--\s*factory-kit:end\s*-->",
+    r"(?:^|\n)(?:\\\\[ \t]*\n+)*\\*<!--\s*factory-kit:begin\s*-->.*?\\*<!--\s*factory-kit:end\s*-->",
     re.DOTALL | re.IGNORECASE,
 )
 
 # Visible fallback markers that survive rich-text round-trips (e.g. ClickUp Delta -> Markdown)
-# when HTML comments are stripped by the remote tracker.
+# when HTML comments are stripped or escaped by the remote tracker.
 _VISIBLE_START_RE = re.compile(
-    r"(?:^|\n)(?:[-*_]{3,}\s*\n+)*#{2,3}\s+Factory Kit Sync\b",
+    r"(?:^|\n)(?:(?:[-*_][ \t]*){3,}\n+)*#{2,3}\s+Factory Kit Sync\b",
     re.IGNORECASE,
 )
 _VISIBLE_END_RE = re.compile(
-    r"(?:\n[-*_]{3,}[ \t]*)?\n[ \t]*[*_]*End of factory-kit sync[*_]*[ \t]*(?:\n|$)",
+    r"(?:\n(?:[-*_][ \t]*){3,})?\n[ \t]*[*_]*End of factory-kit sync[*_]*[ \t]*(?:\n|$)",
     re.IGNORECASE,
 )
 
@@ -85,18 +85,19 @@ class TrackerTaskPayload:
     tags: list[str] = field(default_factory=list)
 
 
-def render_managed_block(body_md: str) -> str:
-    """Wrap rendered markdown inside HTML comment markers + visible ClickUp-safe sentinels."""
+def render_managed_block(body_md: str, *, include_html_comments: bool = True) -> str:
+    """Wrap rendered markdown inside visible sentinels and optional HTML comment markers."""
     cleaned = body_md.strip()
-    return (
-        f"{MANAGED_BEGIN_COMMENT}\n"
+    inner = (
         "---\n\n"
         f"{MANAGED_HEADING}\n\n"
         f"{cleaned}\n\n"
         "---\n"
-        f"_{MANAGED_FOOTER_TEXT}_\n"
-        f"{MANAGED_END_COMMENT}"
+        f"_{MANAGED_FOOTER_TEXT}_"
     )
+    if include_html_comments:
+        return f"{MANAGED_BEGIN_COMMENT}\n{inner}\n{MANAGED_END_COMMENT}"
+    return inner
 
 
 def merge_managed_block(existing_md: str | None, managed_block: str) -> str:
@@ -135,6 +136,7 @@ class TrackerAdapter(abc.ABC):
     """Provider-neutral contract for ticket management systems."""
 
     provider: str = "none"
+    supports_html_comments: bool = True
 
     @abc.abstractmethod
     def inspect_target(self) -> TrackerListInfo:
