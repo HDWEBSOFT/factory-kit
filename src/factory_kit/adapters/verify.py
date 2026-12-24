@@ -581,7 +581,11 @@ def run_dotnet_verify(
 
     frontend_dir = str(verify_cfg.get("frontend_dir") or "").strip("/")
     frontend_commands = [str(c).strip() for c in (verify_cfg.get("frontend_commands") or []) if str(c).strip()]
-    eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "50%")
+    eff_vitest_workers, _vitest_clamped = _resolve_capped_workers(
+        vitest_workers,
+        verify_cfg.get("vitest_workers"),
+        default="50%",
+    )
 
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
@@ -944,6 +948,57 @@ def _prepare_frontend_node_modules(
     return mode
 
 
+def _worker_budget(value: str, cpu_count: int) -> float | None:
+    raw = value.strip().lower()
+    if not raw:
+        return None
+    if raw in ("auto", "logical"):
+        return float(max(1, cpu_count))
+    if raw.endswith("%"):
+        try:
+            pct = float(raw[:-1].strip())
+        except ValueError:
+            return None
+        if pct <= 0:
+            return 0.0
+        return max(1.0, (max(1, cpu_count) * pct) / 100.0)
+    try:
+        num = float(raw)
+    except ValueError:
+        return None
+    return max(0.0, num)
+
+
+def _resolve_capped_workers(
+    override: str | None,
+    configured: Any,
+    *,
+    default: str | None = None,
+    cpu_count: int | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve worker count, capping any CLI override at the repo's configured ceiling.
+
+    Returns ``(effective_value, was_clamped)``. Lowering workers (including ``0``)
+    is always permitted; raising workers above ``factory/config.json`` is clamped.
+    """
+    cap = str(configured).strip() if configured is not None and str(configured).strip() else default
+    if override is None or not str(override).strip():
+        return cap, False
+    req = str(override).strip()
+    if cap is None:
+        return req, False
+    if req == "0":
+        return "0", False
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    req_budget = _worker_budget(req, cpus)
+    cap_budget = _worker_budget(cap, cpus)
+    if req_budget is None:
+        return cap, True
+    if cap_budget is not None and req_budget > cap_budget:
+        return cap, True
+    return req, False
+
+
 def _inject_vitest_workers(cmd: str, vitest_workers: str | None) -> str:
     if not vitest_workers or not str(vitest_workers).strip():
         return cmd
@@ -1213,11 +1268,15 @@ def run_python_ts_verify(
     verify_cfg = policy.get("verify") or {}
     base = base_override or policy["base_branch"]
     configured_components = [str(c).strip() for c in (verify_cfg.get("components") or []) if str(c).strip()] or None
-    eff_vitest_workers = vitest_workers if vitest_workers is not None else str(verify_cfg.get("vitest_workers") or "50%")
-    eff_pytest_workers = (
-        pytest_workers
-        if pytest_workers is not None
-        else (str(verify_cfg["pytest_workers"]).strip() if verify_cfg.get("pytest_workers") is not None else None)
+    eff_vitest_workers, vitest_clamped = _resolve_capped_workers(
+        vitest_workers,
+        verify_cfg.get("vitest_workers"),
+        default="50%",
+    )
+    eff_pytest_workers, pytest_clamped = _resolve_capped_workers(
+        pytest_workers,
+        verify_cfg.get("pytest_workers"),
+        default=None,
     )
     sequential_components = bool(verify_cfg.get("sequential_components", True))
     eff_pre_check_timeout = int(verify_cfg["pre_check_timeout"]) if verify_cfg.get("pre_check_timeout") else None
@@ -1279,9 +1338,19 @@ def run_python_ts_verify(
     else:
         initial_note = f"Started at {utc_now_iso()} (pid {os.getpid()}). Running: {', '.join(runnable or components)}."
 
+    clamp_notes: list[str] = []
+    if pytest_clamped:
+        clamp_notes.append(
+            f"[verify] clamped --pytest-workers {pytest_workers} -> {eff_pytest_workers} (factory/config.json cap)\n"
+        )
+    if vitest_clamped:
+        clamp_notes.append(
+            f"[verify] clamped --vitest-workers {vitest_workers} -> {eff_vitest_workers} (factory/config.json cap)\n"
+        )
     atomic_write_text(
         verify_log,
-        f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} components={','.join(components)}\n",
+        f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} components={','.join(components)}\n"
+        + "".join(clamp_notes),
     )
     atomic_write_text(
         verify_path,

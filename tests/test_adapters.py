@@ -14,6 +14,7 @@ from factory_kit.adapters.verify import (
     _detect_py_ts_components,
     _inject_vitest_workers,
     _prepare_frontend_node_modules,
+    _resolve_capped_workers,
     parse_pytest_results,
     parse_trx_results,
     parse_vitest_json,
@@ -233,3 +234,25 @@ def test_generic_cmd_verify_persists_board_and_skips_docs_only(tmp_path: Path, m
     board = json.loads((repo / "factory" / "board.json").read_text(encoding="utf-8"))
     assert board["jobs"][0]["verify"]["status"] == "PASS"
     assert (repo / "factory" / "jobs" / job / "verify.md").exists()
+
+
+def test_resolve_capped_workers() -> None:
+    # Default when no CLI override
+    assert _resolve_capped_workers(None, "3", cpu_count=8) == ("3", False)
+    assert _resolve_capped_workers(None, None, default="50%", cpu_count=8) == ("50%", False)
+
+    # Lowering workers or disabling xdist is always permitted
+    assert _resolve_capped_workers("2", "4", cpu_count=8) == ("2", False)
+    assert _resolve_capped_workers("0", "4", cpu_count=8) == ("0", False)
+    assert _resolve_capped_workers("25%", "50%", cpu_count=8) == ("25%", False)
+    assert _resolve_capped_workers("2", "50%", cpu_count=8) == ("2", False)
+
+    # Raising workers above factory/config.json is clamped
+    assert _resolve_capped_workers("6", "4", cpu_count=8) == ("4", True)
+    assert _resolve_capped_workers("auto", "3", cpu_count=8) == ("3", True)
+    assert _resolve_capped_workers("100%", "50%", cpu_count=8) == ("50%", True)
+    assert _resolve_capped_workers("6", "50%", cpu_count=8) == ("50%", True)
+    assert _resolve_capped_workers("invalid", "3", cpu_count=8) == ("3", True)
+
+    # Without a configured cap or default, override passes through
+    assert _resolve_capped_workers("4", None, default=None, cpu_count=8) == ("4", False)

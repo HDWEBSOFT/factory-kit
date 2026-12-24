@@ -45,7 +45,7 @@ Only for `spec-review`. Append `Ready: <date>` to `JOB/spec-notes.md`, run `fact
 ### Review round N
 1. Run `factory-kit plan-review <job-id> --worktree <worktree> --round <N>`.
 2. In **one parallel batch**, launch:
-   - `factory-kit verify <job-id> --worktree <worktree>` (writes `JOB/verify.md`; skip only if `HEAD` matches `job.verify.head_sha` and `PASS`), **AND**
+   - `factory-kit verify <job-id> --worktree <worktree>` (writes `JOB/verify.md`; skip only if `HEAD` matches `job.verify.head_sha` and `PASS`; do not raise `--pytest-workers` or `--vitest-workers` above `factory/config.json`), **AND**
    - **only the `picked` reviewers**, giving each `ROOT`, `JOB`, `worktree`, `JOB/round-N`, and `Picked reviewers: <picked list>`.
 3. Wait for `verify` AND all picked reviewers. For each reviewer, read line 1 of `review-*.md` and run `factory-kit set-review <job-id> --reviewer <key> --verdict <PASS|CHANGES>`.
 4. Run `factory-kit close-round <job-id> --head-sha <head_sha>`.

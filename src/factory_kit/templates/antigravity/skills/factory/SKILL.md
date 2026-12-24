@@ -57,7 +57,7 @@ Only for `spec-review`. Append `Ready: <date>` to `JOB/spec-notes.md`, run `fact
 ### Review round N
 1. Run `factory-kit plan-review <job-id> --worktree <worktree> --round <N>`.
 2. In **one parallel turn**, launch:
-   - Background `run_command` (`WaitMsBeforeAsync: 500`): `factory-kit verify <job-id> --worktree <worktree>` (writes `JOB/verify.md`; skip only if `HEAD` matches `job.verify.head_sha` and `PASS`), **AND**
+   - Background `run_command` (`WaitMsBeforeAsync: 500`): `factory-kit verify <job-id> --worktree <worktree>` (writes `JOB/verify.md`; skip only if `HEAD` matches `job.verify.head_sha` and `PASS`; do not raise `--pytest-workers` or `--vitest-workers` above `factory/config.json`), **AND**
    - `invoke_subagent` for **only the `picked` reviewers**, giving each `ROOT`, `JOB`, `worktree`, `JOB/round-N`, and `Picked reviewers: <picked list>`:
      - `factory-principal` (`Model: "pro"`)
      - `factory-security` (`Model: "pro"`)
