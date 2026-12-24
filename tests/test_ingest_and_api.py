@@ -392,6 +392,20 @@ def test_job_artifacts_persisted_in_db_and_survive_disk_deletion(tmp_path: Path,
         assert "TAIL-FAILURE" in db_log["content"]
         assert "truncated in DB snapshot" in db_log["content"]
 
+        # SSE log stream also falls back to DB snapshot when disk log is missing
+        with client.stream("GET", "/api/jobs/gamma/001-persisted/logs/stream?file=verify.log") as stream_resp:
+            assert stream_resp.status_code == 200
+            first_event = ""
+            for line in stream_resp.iter_lines():
+                if line.startswith("data: "):
+                    first_event = line[len("data: ") :]
+                    break
+        parsed_stream = json.loads(first_event)
+        assert parsed_stream["source"] == "db"
+        assert parsed_stream["truncated"] is True
+        assert "HEAD-LINE" in parsed_stream["chunk"]
+        assert "TAIL-FAILURE" in parsed_stream["chunk"]
+
         # Traversal remains blocked even in DB fallback path
         bad = client.get("/api/jobs/gamma/001-persisted/artifacts/..%2Fboard.json")
         assert bad.status_code in (400, 403)

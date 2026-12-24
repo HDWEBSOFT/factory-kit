@@ -12,7 +12,7 @@ interface JobDrawerProps {
   herdrAgents?: HerdrAgentInfo[];
 }
 
-type DrawerTab = 'overview' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'checks';
+type DrawerTab = 'overview' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'artifacts' | 'checks';
 
 const DRAWER_WIDTH_STORAGE_KEY = 'factory-kit-drawer-width';
 const DEFAULT_DRAWER_WIDTH = 768;
@@ -54,8 +54,10 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
   const qc = useQueryClient();
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [selectedReview, setSelectedReview] = useState<string>('');
+  const [selectedArtifact, setSelectedArtifact] = useState<string>('');
   const [selectedLogFile, setSelectedLogFile] = useState<string>('verify.log');
   const [liveLogText, setLiveLogText] = useState<string>('');
+  const [liveLogMeta, setLiveLogMeta] = useState<{ source?: 'disk' | 'db'; truncated?: boolean }>({});
   const [drawerWidth, setDrawerWidth] = useState<number>(loadInitialDrawerWidth);
   const [isResizing, setIsResizing] = useState<boolean>(false);
   const justResizedRef = useRef<boolean>(false);
@@ -99,6 +101,12 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     enabled: Boolean(job && tab === 'reviews' && selectedReview),
   });
 
+  const anyArtifact = useQuery({
+    queryKey: ['artifact', job?.project, job?.id, selectedArtifact],
+    queryFn: () => api.getArtifact(job!.project, job!.id, selectedArtifact),
+    enabled: Boolean(job && tab === 'artifacts' && selectedArtifact),
+  });
+
   const verifyMut = useMutation({
     mutationFn: ({ ac }: { ac: string }) => api.verifyCheck(job!.project, job!.id, ac),
     onSuccess: () => void qc.invalidateQueries(),
@@ -116,8 +124,10 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
 
   useEffect(() => {
     setSelectedReview('');
+    setSelectedArtifact('');
     setSelectedLogFile('verify.log');
     setLiveLogText('');
+    setLiveLogMeta({});
   }, [job?.project, job?.id]);
 
   useEffect(() => {
@@ -126,18 +136,27 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     if (revFiles.length > 0 && !selectedReview) {
       setSelectedReview(revFiles[revFiles.length - 1]);
     }
-  }, [detail, selectedReview]);
+    if (detail.artifacts.length > 0 && (!selectedArtifact || !detail.artifacts.includes(selectedArtifact))) {
+      setSelectedArtifact(detail.artifacts[0]);
+    }
+  }, [detail, selectedReview, selectedArtifact]);
 
   useEffect(() => {
     if (!job || tab !== 'verify') return;
     setLiveLogText('');
+    setLiveLogMeta({});
     const es = new EventSource(
       `/api/jobs/${encodeURIComponent(job.project)}/${encodeURIComponent(job.id)}/logs/stream?file=${encodeURIComponent(selectedLogFile)}`,
     );
     es.addEventListener('log', (ev) => {
       try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as { chunk: string };
+        const parsed = JSON.parse((ev as MessageEvent).data) as {
+          chunk: string;
+          source?: 'disk' | 'db';
+          truncated?: boolean;
+        };
         setLiveLogText((prev) => prev + parsed.chunk);
+        setLiveLogMeta({ source: parsed.source, truncated: parsed.truncated });
       } catch {
         // ignore parse issues
       }
@@ -332,7 +351,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
         </div>
 
         <div className="flex flex-wrap gap-1 border-b border-zinc-200 px-5 py-2 text-xs dark:border-zinc-800">
-          {(['overview', 'agent', 'spec', 'build', 'reviews', 'verify', 'checks'] as const).map((t) => (
+          {(['overview', 'agent', 'spec', 'build', 'reviews', 'verify', 'artifacts', 'checks'] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -342,7 +361,13 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                   : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
-              {t === 'verify' ? 'Verify & Log' : t === 'checks' ? `Checks (${detail?.checks.length ?? job.total_checks})` : t}
+              {t === 'verify'
+                ? 'Verify & Log'
+                : t === 'artifacts'
+                  ? `Artifacts (${detail?.artifacts.length ?? 0})`
+                  : t === 'checks'
+                    ? `Checks (${detail?.checks.length ?? job.total_checks})`
+                    : t}
               {t === 'agent' && agentNeedsAttention && (
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
               )}
@@ -438,7 +463,14 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
 
           {tab === 'spec' &&
             (specArtifact.data?.content ? (
-              <MarkdownView content={specArtifact.data.content} filename="spec.md" />
+              <div className="space-y-2">
+                {specArtifact.data.source === 'db' && (
+                  <span className="inline-flex rounded bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                    DB snapshot (not on disk)
+                  </span>
+                )}
+                <MarkdownView content={specArtifact.data.content} filename="spec.md" />
+              </div>
             ) : (
               <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50">
                 {detail?.artifacts.includes('spec.md') ? 'Loading...' : 'No spec.md found.'}
@@ -447,7 +479,14 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
 
           {tab === 'build' &&
             (buildArtifact.data?.content ? (
-              <MarkdownView content={buildArtifact.data.content} filename="build.md" />
+              <div className="space-y-2">
+                {buildArtifact.data.source === 'db' && (
+                  <span className="inline-flex rounded bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                    DB snapshot (not on disk)
+                  </span>
+                )}
+                <MarkdownView content={buildArtifact.data.content} filename="build.md" />
+              </div>
             ) : (
               <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50">
                 {detail?.artifacts.includes('build.md') ? 'Loading...' : 'No build.md found.'}
@@ -493,8 +532,15 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                 <MarkdownView content={verifyArtifact.data.content} filename="verify.md" />
               )}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-zinc-700 dark:text-zinc-300">Live log tail</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-zinc-700 dark:text-zinc-300">Live log tail</span>
+                    {liveLogMeta.source === 'db' && (
+                      <span className="rounded bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                        DB snapshot{liveLogMeta.truncated ? ' (truncated)' : ''}
+                      </span>
+                    )}
+                  </div>
                   <div className="flex gap-1.5">
                     {logFiles.map((lf) => (
                       <button
@@ -515,6 +561,62 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                   {liveLogText || 'Waiting for log output...'}
                 </pre>
               </div>
+            </div>
+          )}
+
+          {tab === 'artifacts' && (
+            <div className="space-y-3">
+              {!detail?.artifacts.length ? (
+                <p className="text-zinc-500">No artifacts stored for this job yet.</p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    {detail.artifacts.map((af) => (
+                      <button
+                        key={af}
+                        onClick={() => setSelectedArtifact(af)}
+                        className={`rounded border px-2 py-1 font-mono text-[11px] ${
+                          selectedArtifact === af
+                            ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/50 dark:bg-indigo-500/15 dark:text-indigo-200'
+                            : 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400'
+                        }`}
+                      >
+                        {af}
+                      </button>
+                    ))}
+                  </div>
+                  {anyArtifact.data ? (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
+                        <span className="font-mono text-zinc-700 dark:text-zinc-300">{anyArtifact.data.path}</span>
+                        <span>·</span>
+                        <span>{anyArtifact.data.size.toLocaleString()} bytes</span>
+                        {anyArtifact.data.source === 'db' && (
+                          <span className="rounded bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                            DB snapshot (not on disk)
+                          </span>
+                        )}
+                        {anyArtifact.data.truncated && (
+                          <span className="rounded bg-zinc-100 px-2 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                            truncated
+                          </span>
+                        )}
+                      </div>
+                      {anyArtifact.data.path.endsWith('.md') ? (
+                        <MarkdownView content={anyArtifact.data.content} filename={anyArtifact.data.path} />
+                      ) : (
+                        <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-3 font-mono text-[11px] text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-200">
+                          {anyArtifact.data.content}
+                        </pre>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50">
+                      Loading...
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
 

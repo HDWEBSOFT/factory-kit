@@ -82,7 +82,7 @@ export const api = {
   getJobDetail: (project: string, jobId: string) =>
     fetchJson<JobDetail>(`/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}`),
   getArtifact: (project: string, jobId: string, artifactPath: string) =>
-    fetchJson<{ path: string; content: string; size: number }>(
+    fetchJson<{ path: string; content: string; size: number; source?: 'disk' | 'db'; truncated?: boolean }>(
       `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/artifacts/${artifactPath}`,
     ),
   getChecks: (project?: string, status: string = 'open', exclude?: string[]) => {

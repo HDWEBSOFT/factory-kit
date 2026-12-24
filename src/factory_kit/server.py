@@ -528,33 +528,54 @@ def create_app(
         job_key: str,
         file: str = Query(default="verify.log"),
     ) -> StreamingResponse:
+        clean_file = _validate_artifact_rel_path(file)
+        db_fallback: dict[str, Any] | None = None
         with session_factory() as session:
             proj = session.execute(select(Project).where(Project.slug == project_slug)).scalar_one_or_none()
             if proj is None:
                 raise HTTPException(status_code=404, detail="Project not found")
             root = Path(proj.root_path)
+            row = session.execute(
+                select(JobArtifact)
+                .join(Job, JobArtifact.job_id == Job.id)
+                .where(Job.project_id == proj.id, Job.job_key == job_key, JobArtifact.rel_path == clean_file)
+            ).scalar_one_or_none()
+            if row is not None:
+                db_fallback = {
+                    "content": row.content,
+                    "truncated": bool(row.truncated),
+                }
 
-        if not file or file.startswith("/") or ".." in file or "\\" in file:
-            raise HTTPException(status_code=400, detail="Invalid log filename")
         job_dir = (root / "factory" / "jobs" / job_key).resolve()
-        log_path = (job_dir / file).resolve()
+        log_path = (job_dir / clean_file).resolve()
         if not log_path.is_relative_to(job_dir):
             raise HTTPException(status_code=403, detail="Log path escapes job directory")
 
         async def generator():
             offset = 0
             idle_ticks = 0
+            sent_db_snapshot = False
+            if not log_path.exists() and db_fallback is not None:
+                snap_text = db_fallback["content"]
+                sent_db_snapshot = True
+                yield (
+                    f"event: log\ndata: {json.dumps({'file': clean_file, 'chunk': snap_text, 'offset': len(snap_text), 'source': 'db', 'truncated': db_fallback['truncated']})}\n\n"
+                )
             while True:
                 if log_path.exists():
                     text = log_path.read_text(encoding="utf-8", errors="replace")
+                    if sent_db_snapshot:
+                        # Live disk file appeared after DB snapshot: reset and stream live file
+                        sent_db_snapshot = False
+                        offset = 0
                     if len(text) > offset:
                         chunk = text[offset:]
                         offset = len(text)
                         idle_ticks = 0
-                        yield f"event: log\ndata: {json.dumps({'file': file, 'chunk': chunk, 'offset': offset})}\n\n"
+                        yield f"event: log\ndata: {json.dumps({'file': clean_file, 'chunk': chunk, 'offset': offset, 'source': 'disk', 'truncated': False})}\n\n"
                 idle_ticks += 1
                 if idle_ticks % 10 == 0:
-                    yield f"event: ping\ndata: {json.dumps({'exists': log_path.exists()})}\n\n"
+                    yield f"event: ping\ndata: {json.dumps({'exists': log_path.exists() or sent_db_snapshot})}\n\n"
                 await asyncio.sleep(1.0)
 
         return StreamingResponse(generator(), media_type="text/event-stream")
