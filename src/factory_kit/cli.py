@@ -46,6 +46,7 @@ from factory_kit.daemon import (
 from factory_kit.db.models import Job, JobCheck, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
 from factory_kit.guard import run_guard_stdin
+from factory_kit.herdr_mod import herdr_mod_status, install_herdr_mod, uninstall_herdr_mod
 from factory_kit.ingest import (
     RepoBoardStore,
     atomic_write_text,
@@ -576,6 +577,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "daemon": daemon_status(),
         "herdr": {k: v for k, v in herdr_status().items() if k != "agents"}
         | {"agent_count": len(herdr_status().get("agents", []))},
+        "herdr_mod": herdr_mod_status(),
         "verify_queue": get_verify_queue_state(),
         "tools": tools,
     }
@@ -656,6 +658,23 @@ def cmd_herdr(args: argparse.Namespace) -> int:
         return 0
     if action == "status":
         print(json.dumps(herdr_status(), indent=2))
+        return 0
+    if action == "install-mod":
+        out = install_herdr_mod(
+            herdr_app_home=args.herdr_app_home,
+            api_base=args.api_base,
+            run_check=not args.no_check,
+        )
+        print(json.dumps(out, indent=2))
+        chk = out.get("check") or {}
+        if chk.get("ran") and chk.get("ok") is False:
+            return 1
+        return 0
+    if action == "uninstall-mod":
+        print(json.dumps(uninstall_herdr_mod(herdr_app_home=args.herdr_app_home), indent=2))
+        return 0
+    if action == "mod-status":
+        print(json.dumps(herdr_mod_status(herdr_app_home=args.herdr_app_home), indent=2))
         return 0
     raise ValueError(f"Unknown herdr action: {action}")
 
@@ -1189,10 +1208,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--host")
     p_open.add_argument("--port", type=int)
 
-    p_hd = sub.add_parser("herdr", help="Herdr sidebar integration helpers")
+    p_hd = sub.add_parser("herdr", help="Herdr integration and Companion Mod helpers")
     hd_sub = p_hd.add_subparsers(dest="herdr_action", required=True)
     hd_sub.add_parser("snippet", help="Print ~/.config/herdr/config.toml sidebar snippet")
     hd_sub.add_parser("status", help="Show Herdr connection and live agent list")
+    p_hd_ins = hd_sub.add_parser("install-mod", help="Install the Factory Kit Companion Mod into Herdr.app")
+    p_hd_ins.add_argument("--herdr-app-home", help="Target Herdr.app config directory (default: ~/.config/herdr-app)")
+    p_hd_ins.add_argument("--api-base", help="Override daemon URL stored in mod config.json")
+    p_hd_ins.add_argument("--no-check", action="store_true", help="Skip running `herdr-app check` after install")
+    p_hd_un = hd_sub.add_parser("uninstall-mod", help="Remove the Factory Kit Companion Mod from Herdr.app")
+    p_hd_un.add_argument("--herdr-app-home", help="Target Herdr.app config directory (default: ~/.config/herdr-app)")
+    p_hd_ms = hd_sub.add_parser("mod-status", help="Show Factory Kit Companion Mod installation status")
+    p_hd_ms.add_argument("--herdr-app-home", help="Target Herdr.app config directory (default: ~/.config/herdr-app)")
 
     p_st = sub.add_parser("stats", help="Show cross-project job statistics")
     p_st.add_argument("--project")

@@ -1,0 +1,32 @@
+{
+  "place": "none",
+  "title": "Factory Kit",
+  "focusable": true,
+  "overlay": {
+    "width": 940,
+    "height": 640
+  },
+  "palette": [
+    {
+      "title": "Factory Kit: Open Companion",
+      "command": "mod.open",
+      "args": { "name": "factory-kit" },
+      "group": "Factory Kit",
+      "words": "factory jobs board queue agents spec review"
+    },
+    {
+      "title": "Factory Kit: Open in New Tab",
+      "command": "tab.new",
+      "args": { "name": "Factory Kit", "mod": "factory-kit" },
+      "group": "Factory Kit",
+      "words": "factory dashboard board tab"
+    },
+    {
+      "title": "Factory Kit: Split Right Pane",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "factory-kit" },
+      "group": "Factory Kit",
+      "words": "factory sidebar pane split"
+    }
+  ]
+}

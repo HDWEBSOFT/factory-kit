@@ -235,3 +235,42 @@ def test_global_verify_queue_serializes_slots(monkeypatch, tmp_path: Path) -> No
     final_state = get_verify_queue_state()
     assert final_state["active"] == []
     assert final_state["queued"] == []
+
+
+def test_herdr_companion_mod_install_status_and_uninstall(monkeypatch, tmp_path: Path) -> None:
+    from factory_kit import herdr_mod
+
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
+    fake_herdr_home = tmp_path / "herdr-app"
+    monkeypatch.setattr(herdr_mod, "resolve_herdr_app_binary", lambda: None)
+
+    before = herdr_mod.herdr_mod_status(fake_herdr_home)
+    assert before["installed"] is False
+
+    installed = herdr_mod.install_herdr_mod(
+        herdr_app_home=fake_herdr_home,
+        api_base="http://127.0.0.1:8799/",
+        run_check=True,
+    )
+    assert installed["installed"] is True
+    assert installed["api_base"] == "http://127.0.0.1:8799"
+    assert installed["check"]["ran"] is False
+
+    mod_dir = fake_herdr_home / "mods" / "factory-kit"
+    assert (mod_dir / "main.js").is_file()
+    assert (mod_dir / "mod.json").is_file()
+    cfg = json.loads((mod_dir / "config.json").read_text(encoding="utf-8"))
+    assert cfg["apiBase"] == "http://127.0.0.1:8799"
+    manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+    assert manifest["place"] == "none"
+    assert any(p["command"] == "mod.open" for p in manifest["palette"])
+
+    mid = herdr_mod.herdr_mod_status(fake_herdr_home)
+    assert mid["installed"] is True
+    assert mid["api_base"] == "http://127.0.0.1:8799"
+
+    removed = herdr_mod.uninstall_herdr_mod(herdr_app_home=fake_herdr_home)
+    assert removed["removed"] is True
+    assert not mod_dir.exists()
+    assert herdr_mod.herdr_mod_status(fake_herdr_home)["installed"] is False
+

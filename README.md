@@ -1,44 +1,171 @@
 # factory-kit
 
-Shared control plane, stack-aware initializer, Claude Code guardrail hook/agents, and multi-project SQLite (PostgreSQL-ready) dashboard for the local software factory.
+Shared local software factory control plane, stack-aware repo initializer, agent guardrails, deterministic verification pipeline, and multi-project dashboard (SQLite by default, PostgreSQL-ready).
 
-## Quick start
+## Inspiration
+
+This project is inspired by **[Build a Better Software Factory with Claude Code](https://www.youtube.com/watch?v=RiaTyJ2POVo)** by **ZazenCodes** — bringing an orchestrated, multi-stage coding-agent pipeline (spec → build → deterministic verification → review → risk gate → PR) into a reusable, multi-project local toolkit that works across repositories, stacks, and agent runtimes.
+
+## Features
+
+- **Multi-project control plane & live dashboard:** Tracks jobs across all registered repositories in one Kanban board and job detail drawer (FastAPI + SQLAlchemy/Alembic + React/Vite + live SSE via `watchfiles`).
+- **Stack-aware `init` & forge sync:** Auto-detects repository stack (`dotnet`, `python-ts`, `generic`), git forge (`github`, `azure`, `manual`), and base branch, keeping `factory/` and `.worktrees/` isolated in `.git/info/exclude`.
+- **Shared agent templates & PreToolUse guardrails:** Installs `/factory` skills, specialized subagents (`spec-writer`, `builder`, `principal`, `security`, `uiux`, `e2e`), and deterministic PreToolUse guardrails for **Claude Code** (`~/.claude`) and **Antigravity** (`~/.gemini/config/plugins/factory-kit`).
+- **Deterministic workflow & verification gates:** Spec gate, round-based review planning, deterministic risk gate, known-failure matching, singleton app lock, and manual acceptance-check tracking (`verify-check`, `fail-check`, `verify-all`).
+- **Cross-repo Global Verify Queue:** Serializes heavy test/build runs across repositories using `fcntl.flock` slots (`max_concurrent = 1` by default; bypassable per run with `--no-queue`) to avoid CPU/RAM saturation.
+- **Always-on background daemon (macOS `launchd`):** Run the dashboard continuously at `http://127.0.0.1:8787` with `factory-kit daemon install` and open it anytime via `factory-kit open`.
+- **Optional Herdr integration (`hc` + `herdr-app`) & native Companion Mod:**
+  - Automatically detects `herdr-core` (`hc`) + `herdr-app` (with legacy `herdr` fallback) to bind jobs to live agent terminals, stream output, send audited quick keys/prompts, focus panes, and deliver stage notifications.
+  - Bundles a native GPUI **Herdr.app Companion Mod** (open as an overlay, tab, or split pane right inside Herdr) while keeping `factory-kit` **100% standalone** if you do not use Herdr (`[herdr] enabled = false`).
+
+## Prerequisites
+
+- Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/)
+- Node.js & `npm` (for building the React dashboard in `web/`)
+- `git` (and optionally `gh` or `az` CLI for PR sync)
+- Optional: [`Herdr`](https://herdr.dev) (`herdr-core` `hc` + `herdr-app`) for live terminal agent bridge and the native Companion Mod
+
+## Quick Start
+
+### 1. Build & install globally
 
 ```bash
-# Clone, build dashboard, and install globally in editable mode
 git clone https://github.com/quynhlv/factory-kit.git
 cd factory-kit
-cd web && npm ci && npm run build && cd ..
-uv tool install -e . --python 3.12
 
-# Link shared Claude Code agents, skill, and PreToolUse hook into ~/.claude/
+# Build the React dashboard
+npm --prefix web ci
+npm --prefix web run build
+
+# Install the CLI globally in editable mode
+uv tool install -e . --python 3.12
+```
+
+### 2. Install global agent templates & guardrails
+
+```bash
+# Claude Code (~/.claude/)
 factory-kit install
 
-# Or install as a global Antigravity plugin (~/.gemini/config/plugins/factory-kit/)
+# Antigravity plugin (~/.gemini/config/plugins/factory-kit/)
 factory-kit install --target antigravity
 
-# Or install both Claude Code and Antigravity runtimes
+# Both Claude Code and Antigravity
 factory-kit install --target all
+```
 
-# Register an existing factory repo without modifying it
-factory-kit register /path/to/repo --slug my-repo --name "My Repo"
+### 3. Register or initialize repositories
 
-# Or initialize factory/ files in a new repo (auto-detects stack, forge, base branch)
-cd /path/to/new-repo
+```bash
+# Initialize factory/ files in a repo (auto-detects stack, forge, base branch)
+cd /path/to/your-repo
 factory-kit init
 
-# Launch the shared multi-project dashboard
+# Or register an existing factory repo without modifying it
+factory-kit register /path/to/existing-repo --slug my-repo --name "My Repo"
+```
+
+### 4. Start the dashboard
+
+Run directly in the foreground:
+
+```bash
 factory-kit serve
+```
 
-# Or install as an always-on macOS launchd background daemon (http://127.0.0.1:8787)
+Or install as an always-on macOS `launchd` background service (`http://127.0.0.1:8787`):
+
+```bash
 factory-kit daemon install
+factory-kit daemon status
 factory-kit open
+```
 
-# Optional: print Herdr sidebar config snippet ($factory_job / $factory_stage)
-factory-kit herdr snippet
+Check your overall environment, registered repos, daemon, Herdr status, and verify queue at any time:
+
+```bash
+factory-kit doctor
+```
+
+## Optional: Herdr Integration & Companion Mod
+
+`factory-kit` works completely standalone without Herdr. If you use `Herdr.app` (`herdr-core` `hc` + `herdr-app`), you can additionally install the native GPUI Companion Mod:
+
+```bash
+# Install and run `herdr-app check`
+factory-kit herdr install-mod
+
+# Check install status or live Herdr connection
+factory-kit herdr mod-status
+factory-kit herdr status
+
+# Remove the mod cleanly
+factory-kit herdr uninstall-mod
+```
+
+Once installed, open the Companion Mod directly inside `Herdr.app` via the Command Palette (`Cmd+Shift+P` → search **`Factory Kit`**) or from the shell:
+
+```bash
+herdr-app do mod.open --name factory-kit                      # Overlay (Esc to close)
+herdr-app do tab.new --name "Factory Kit" --mod factory-kit   # Dedicated tab
+herdr-app do pane.split --direction right --mod factory-kit   # Split pane beside terminal
+```
+
+> Legacy `herdr` CLI users can also generate a sidebar snippet via `factory-kit herdr snippet`.
+
+## Configuration (`~/.factory-kit/config.toml`)
+
+```toml
+database_url = "sqlite:////Users/<you>/.factory-kit/factory.db"
+
+[server]
+host = "127.0.0.1"
+port = 8787
+
+[herdr]
+enabled = true          # Set to false for strict standalone mode (hides Herdr UI & skips CLI calls)
+binary = "auto"         # Auto-detects `hc` (herdr-core), falls back to legacy `herdr`
+notify_stages = ["needs-human", "pr-open", "failed"]
+notify_verify_fail = true
+
+[verify]
+max_concurrent = 1      # Cross-repo Global Verify Queue slot limit
+queue_poll_ms = 1000
+
+[[projects]]
+slug = "my-repo"
+name = "My Repo"
+root_path = "/path/to/my-repo"
+stack = "python-ts"
+forge = "github"
+base_branch = "origin/dev"
+```
+
+## CLI Overview
+
+| Command | Purpose |
+| --- | --- |
+| `factory-kit init` / `register` | Initialize `factory/` in a repo or register an existing repo |
+| `factory-kit install --target <claude\|antigravity\|all>` | Install shared agents, `/factory` skill, and PreToolUse guard hook |
+| `factory-kit serve` | Run the FastAPI dashboard and live SSE server in the foreground |
+| `factory-kit daemon <install\|status\|restart\|logs\|uninstall>` | Manage the always-on macOS `launchd` background service |
+| `factory-kit open` | Open the dashboard in your default browser |
+| `factory-kit doctor` | Inspect toolchains, DB, projects, daemon, Herdr bridge/mod, and verify queue |
+| `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
+| `factory-kit verify <job_id> --worktree <path>` | Run stack-aware verification through the cross-repo Global Verify Queue |
+| `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod\|snippet>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
+
+## Development & Testing
+
+```bash
+# Run Python test suite & linter
+uv run pytest
+uv run ruff check src tests
+
+# Rebuild web frontend
+npm --prefix web run build
 ```
 
 ## Architecture
 
-- [Always-On Daemon, Herdr Bridge, and Global Verify Queue](docs/architecture-daemon-herdr-bridge.md)
-
+- [Always-On Daemon, Herdr Bridge, Global Verify Queue, and Companion Mod](docs/architecture-daemon-herdr-bridge.md)

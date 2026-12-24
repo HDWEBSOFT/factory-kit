@@ -141,3 +141,19 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
 - Completely independent of `factory-kit serve`; kernel automatically releases locks if a verify process crashes or is `SIGKILL`ed.
 - `state.json` records active and waiting jobs and prunes dead PIDs on every read/mutation.
 - Wraps `cmd_verify()` in `src/factory_kit/cli.py`, covering built-in verifiers (`dotnet`, `python-ts`, `generic`) as well as repo-local `factory/cli.py` hooks. Pass `--no-queue` to bypass when needed.
+
+## 5. Optional Herdr.app Companion Mod (`gpui-kit`)
+
+- `Herdr.app` renders mods natively using GPUI (`gpui-kit` / `gpui-shell`) rather than HTML/WebView.
+- `factory-kit` bundles an optional, compact Companion Mod under `src/factory_kit/templates/herdr_mod/` (`mod.json` + `main.js`) that talks directly to the always-on daemon (`http://127.0.0.1:8787`) over localhost HTTP and uses Herdr's live `agents()`, `spaces()`, `panes()`, and `run("agent.focus", ...)` APIs.
+- Capabilities:
+  - Cross-project job list sorted by urgency with project & active filters, Verify Queue status pill, and live agent status badges.
+  - 1-click **Focus in Herdr** (`agent.focus`) and **Peek** (`terminal.peek`), plus audited **Bind / Unbind**, **Quick Keys**, and **Send Prompt** via the daemon's CSRF-protected endpoints.
+  - Built-in read-only Markdown/JSON artifact preview (`spec.md`, `build.md`, `review-*.md`, `decision.md`) and 1-click manual check verification.
+  - Open on demand from the Command Palette as an overlay (`mod.open --name factory-kit`), a tab (`tab.new --mod factory-kit`), or a split pane (`pane.split --direction right --mod factory-kit`).
+- Lifecycle CLI (`src/factory_kit/herdr_mod.py`):
+  - `factory-kit herdr install-mod [--herdr-app-home PATH] [--api-base URL] [--no-check]`
+  - `factory-kit herdr mod-status`
+  - `factory-kit herdr uninstall-mod`
+- Remains 100% opt-in: users without Herdr never need to install the mod and continue using the standalone web dashboard.
+
