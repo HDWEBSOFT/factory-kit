@@ -19,6 +19,7 @@ def _fake_completed(stdout: str = "", stderr: str = "", rc: int = 0) -> subproce
 
 
 def test_herdr_context_and_metadata(monkeypatch) -> None:
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
     monkeypatch.setenv("HERDR_ENV", "1")
     monkeypatch.setenv("HERDR_WORKSPACE_ID", "w2")
     monkeypatch.setenv("HERDR_TAB_ID", "w2:t1")
@@ -26,11 +27,12 @@ def test_herdr_context_and_metadata(monkeypatch) -> None:
 
     ctx = herdr.current_herdr_context()
     assert ctx is not None
+    assert ctx["kind"] == "herdr"
     assert ctx["pane_id"] == "w2:p5"
     assert ctx["workspace_id"] == "w2"
 
     calls: list[list[str]] = []
-    monkeypatch.setattr(herdr, "resolve_herdr_binary", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("legacy", "/usr/local/bin/herdr"))
     monkeypatch.setattr(
         herdr.subprocess,
         "run",
@@ -44,9 +46,69 @@ def test_herdr_context_and_metadata(monkeypatch) -> None:
     assert any("--clear-token" in c and "--clear-title" in c for c in calls)
 
 
+def test_herdr_core_hc_context_list_labels_and_controls(monkeypatch) -> None:
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1b")
+    ctx = herdr.current_herdr_context()
+    assert ctx is not None
+    assert ctx["kind"] == "herdr-core"
+    assert ctx["pane_id"] == "t1b"
+
+    calls: list[list[str]] = []
+    sample_ls = json.dumps(
+        {
+            "terminals": [
+                {"address": "t1", "agent": "zsh", "cwd": "/repo/a", "state": "live", "where": "a / 1"},
+                {"address": "t1b", "agent": "claude-code", "cwd": "/repo/ewebinar", "state": "live", "status": "idle", "where": "ewebinar / 1"},
+                {"address": "t9", "agent": "claude-code", "cwd": "/repo/old", "state": "finished", "status": "done"},
+            ]
+        }
+    )
+
+    def _fake_run(cmd, **_kw):
+        calls.append(list(cmd))
+        if cmd[1:3] == ["ls", "--json"]:
+            return _fake_completed(sample_ls)
+        if cmd[1] == "read":
+            return _fake_completed("screen line 1\nscreen line 2\n")
+        return _fake_completed("{}")
+
+    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("hc", "/Users/q/.local/bin/hc"))
+    monkeypatch.setattr(herdr, "resolve_herdr_app_binary", lambda: "/Users/q/.local/bin/herdr-app")
+    monkeypatch.setattr(herdr.subprocess, "run", _fake_run)
+    herdr.invalidate_agents_cache()
+
+    agents = herdr.list_agents(use_cache=False)
+    assert len(agents) == 1
+    assert agents[0]["pane_id"] == "t1b"
+    assert agents[0]["agent"] == "claude-code"
+    assert agents[0]["status"] == "idle"
+    assert agents[0]["workspace_id"] == "ewebinar / 1"
+
+    assert herdr.report_job_metadata("t1b", project_slug="ewebinar", job_id="001-demo", stage="build", round_num=1)
+    assert any(c[:3] == ["/Users/q/.local/bin/hc", "label", "t1b"] and "factory_job=001-demo" in c for c in calls)
+
+    assert herdr.clear_job_metadata("t1b")
+    assert any(c[:3] == ["/Users/q/.local/bin/hc", "label", "t1b"] and "factory_job=" in c for c in calls)
+
+    snap = herdr.read_agent_output("t1b", lines=100)
+    assert "screen line 1" in snap["text"]
+
+    sent = herdr.send_prompt("t1b", "continue")
+    assert sent["ok"] is True
+    assert any(c[:4] == ["/Users/q/.local/bin/hc", "send", "--json", "t1b"] for c in calls)
+
+    keys_res = herdr.send_keys("t1b", ["y", "enter"])
+    assert keys_res["ok"] is True
+    assert any(c[:5] == ["/Users/q/.local/bin/hc", "keys", "--json", "t1b", "y"] for c in calls)
+
+    foc = herdr.focus_agent("t1b")
+    assert foc["ok"] is True
+    assert any(c[:5] == ["/Users/q/.local/bin/herdr-app", "do", "agent.focus", "--terminal", "t1b"] for c in calls)
+
+
 def test_herdr_notify_stage_transition_dedup(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
-    monkeypatch.setattr(herdr, "resolve_herdr_binary", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("legacy", "/usr/local/bin/herdr"))
     calls: list[list[str]] = []
     monkeypatch.setattr(
         herdr.subprocess,
@@ -112,7 +174,7 @@ def test_herdr_resolve_and_prompt_guards(monkeypatch, tmp_path: Path) -> None:
     assert res_stale["stale_binding"] is True
 
     # Prompt state guards
-    monkeypatch.setattr(herdr, "resolve_herdr_binary", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("legacy", "/usr/local/bin/herdr"))
     monkeypatch.setattr(herdr, "list_agents", lambda **_kw: agents)
     monkeypatch.setattr(herdr.subprocess, "run", lambda cmd, **_kw: _fake_completed(json.dumps({"ok": True})))
 

@@ -518,7 +518,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
     tools: dict[str, str | None] = {}
-    for binary in ("factory-kit", "herdr", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
+    for binary in ("factory-kit", "hc", "herdr-app", "herdr", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
         tools[binary] = shutil.which(binary)
 
     claude_dir = Path.home() / ".claude"

@@ -3,7 +3,7 @@
 This document records the architecture of the `factory-kit` local control plane enhancements (Phase 1 + Phase 2):
 
 1. **Always-on macOS `launchd` daemon** for `factory-kit serve` (`http://127.0.0.1:8787`).
-2. **Optional Herdr (`0.9.5+`) integration** providing sidebar metadata badges, stage/failure toast notifications, and two-way interactive agent control from the web dashboard.
+2. **Optional Herdr integration** supporting **`herdr-core` (`hc` + `herdr-app`)** as the primary backend (with legacy `herdr 0.9.x` fallback) — providing terminal labels/metadata, notifications, and two-way interactive agent control from the web dashboard.
 3. **Cross-repo Global Verify Queue** using kernel-managed `fcntl.flock` slots to prevent CPU saturation when multiple projects verify concurrently.
 
 `factory-kit` remains **100% usable standalone without Herdr**. All Herdr hooks degrade silently when `HERDR_ENV` is unset, `herdr` is absent, or `[herdr] enabled = false` is configured in `~/.factory-kit/config.toml`.
@@ -61,7 +61,7 @@ port = 8787
 
 [herdr]
 enabled = true
-binary = "herdr"
+binary = "auto"   # auto-detects `hc` / `herdr-core` first, falls back to legacy `herdr`
 session = ""
 notify_stages = ["needs-human", "pr-open", "failed"]
 notify_verify_fail = true
@@ -93,20 +93,17 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
   - `factory-kit daemon logs [--lines 100] [--stream stderr|stdout] [--follow]`
   - `factory-kit open`
 
-### 3.2. Herdr Sidebar Metadata & Notifications (`src/factory_kit/adapters/herdr.py`)
+### 3.2. Herdr Terminal Labels & Notifications (`src/factory_kit/adapters/herdr.py`)
 
-- **Context capture:** `workflow_init_job()` and `workflow_transition()` capture `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, `HERDR_PANE_ID`, and `HERDR_SESSION` into `job["runtime"]` when `HERDR_ENV=1`.
-- **Sidebar tokens:** Active stages push display-only metadata via:
-  ```bash
-  herdr pane report-metadata --source factory-kit <PANE_ID> \
-    --token factory_project=<slug> \
-    --token factory_job=<job_id> \
-    --token factory_stage=<stage> \
-    --token factory_round=R<round> \
-    --title "<job_id> · <stage>"
-  ```
-  Terminal stages (`merged`, `failed`) clear these tokens. Run `factory-kit herdr snippet` to print the matching `[ui.sidebar.agents]` block for `~/.config/herdr/config.toml`.
-- **Toast notifications:** `notify_stage_transition()` fires `herdr notification show` only when `old_stage != new_stage` and `new_stage` is in `notify_stages` (`--sound request` for `needs-human`/`failed`, `--sound done` for `pr-open`/`merged`). `cmd_verify` also notifies on verification failure when `notify_verify_fail = true`.
+- **Backend auto-detection (`binary = "auto"`):** Prefers `hc` / `herdr-core` (used by `Herdr.app`) and falls back to legacy `herdr 0.9.x` if present.
+- **Context capture:** `workflow_init_job()` and `workflow_transition()` capture `$HC_TERMINAL_ID` (under `herdr-core`) or `HERDR_ENV=1` + `HERDR_PANE_ID` (under legacy `herdr`) into `job["runtime"]`.
+- **Labels / metadata:**
+  - Under `herdr-core`: pushes labels via `hc label <id> factory_project=... factory_job=... factory_stage=... factory_round=R...` (cleared via `key=` when `merged`/`failed`).
+  - Under legacy `herdr`: pushes display tokens via `herdr pane report-metadata --source factory-kit <pane_id> ...`.
+- **Interactive controls:**
+  - Under `herdr-core`: `hc ls --json`, `hc read`, `hc send`, `hc keys`, and `herdr-app do agent.focus --terminal <id>` (fallback `pane.focus`).
+  - Under legacy `herdr`: `herdr agent list|read|prompt|send-keys|focus`.
+- **Notifications:** `notify_stage_transition()` fires only when `old_stage != new_stage` and `new_stage` is in `notify_stages` (uses native macOS `osascript` notifications under `herdr-core`, or `herdr notification show` under legacy `herdr`). `cmd_verify` also notifies on verification failure when `notify_verify_fail = true`.
 
 ---
 

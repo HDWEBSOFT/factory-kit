@@ -56,7 +56,7 @@ DEFAULT_SERVER_CONFIG: dict[str, Any] = {
 
 DEFAULT_HERDR_CONFIG: dict[str, Any] = {
     "enabled": True,
-    "binary": "herdr",
+    "binary": "auto",
     "session": "",
     "notify_stages": ["needs-human", "pr-open", "failed"],
     "notify_verify_fail": True,
