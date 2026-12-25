@@ -648,16 +648,46 @@ def run_dotnet_verify(
     except subprocess.CalledProcessError:
         base_sha = ""
     effective_no_baseline = bool(no_baseline or (base_sha and base_sha == head_sha))
-    try:
-        changed = git_diff_files(wt, f"{base}...HEAD")
-    except subprocess.CalledProcessError:
-        changed = []
-    docs_only = len(changed) > 0 and all(f.endswith(".md") or f.startswith("docs/") for f in changed)
 
     job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
     verify_path = job_dir / "verify.md"
     verify_log = job_dir / "verify.log"
+
+    changed: list[str] = []
+    diff_error: str | None = None
+    try:
+        changed = git_diff_files(wt, f"{base}...HEAD")
+    except subprocess.CalledProcessError as exc:
+        diff_error = (exc.stderr or exc.stdout or str(exc)).strip()
+
+    if diff_error and eff_scope == "affected":
+        elapsed = int(time.monotonic() - started)
+        err_msg = f"git diff '{base}...HEAD' failed (cannot compute affected tests): {diff_error}"
+        atomic_write_text(verify_log, f"verify failed at {utc_now_iso()} commit={head_sha}: {err_msg}\n")
+        atomic_write_text(
+            verify_path,
+            f"VERDICT: FAIL\n\nCommit `{head_sha}` against `{base}` ({elapsed}s) | Scope: `{eff_scope}`.\n\n## Build / runner errors\n- {err_msg}\n",
+        )
+        summary = {
+            "status": "FAIL",
+            "scope": eff_scope,
+            "head_sha": head_sha,
+            "regressions": [],
+            "known_failures": 0,
+            "pre_existing_unlisted": [],
+            "errors": [err_msg],
+            "duration_seconds": elapsed,
+        }
+        if standalone_out is not None:
+            atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+        else:
+            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+            store.emit_event(job_id, "verify.completed", summary)
+            sync_repo_to_db(store.root)
+        return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
+
+    docs_only = (diff_error is None) and len(changed) > 0 and all(f.endswith(".md") or f.startswith("docs/") for f in changed)
 
     if docs_only:
         elapsed = int(time.monotonic() - started)
@@ -1583,11 +1613,52 @@ def run_python_ts_verify(
         base_sha = ""
     effective_no_baseline = bool(no_baseline or (base_sha and base_sha == head_sha))
 
+    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    verify_path = job_dir / "verify.md"
+    verify_log = job_dir / "verify.log"
+
     changed: list[str] = []
+    diff_error: str | None = None
     try:
         changed = git_diff_files(wt, f"{base}...HEAD")
-    except subprocess.CalledProcessError:
-        changed = []
+    except subprocess.CalledProcessError as exc:
+        diff_error = (exc.stderr or exc.stdout or str(exc)).strip()
+
+    configured_scope = (
+        "affected"
+        if (scope or str(verify_cfg.get("scope") or "full")).strip().lower() == "affected"
+        else "full"
+    )
+    needs_diff = (not components_override) or (
+        configured_scope == "affected"
+        or any(_resolve_component_scope(verify_cfg, c, scope) == "affected" for c in (components_override or []))
+    )
+    if diff_error and needs_diff:
+        elapsed = int(time.monotonic() - started)
+        err_msg = f"git diff '{base}...HEAD' failed (cannot detect changed components/tests): {diff_error}"
+        atomic_write_text(verify_log, f"verify failed at {utc_now_iso()} commit={head_sha}: {err_msg}\n")
+        atomic_write_text(
+            verify_path,
+            f"VERDICT: FAIL\n\nCommit `{head_sha}` against `{base}` ({elapsed}s) | Scope: `{configured_scope}`.\n\n## Check / runner errors\n- {err_msg}\n",
+        )
+        summary = {
+            "status": "FAIL",
+            "scope": configured_scope,
+            "head_sha": head_sha,
+            "regressions": [],
+            "known_failures": 0,
+            "pre_existing_unlisted": [],
+            "pre_check_failures": [err_msg],
+            "duration_seconds": elapsed,
+        }
+        if standalone_out is not None:
+            atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+        else:
+            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+            store.emit_event(job_id, "verify.completed", summary)
+            sync_repo_to_db(store.root)
+        return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
 
     if components_override:
         components = [c.strip() for c in components_override if c.strip()]
@@ -1601,16 +1672,7 @@ def run_python_ts_verify(
     elif unique_scopes:
         overall_scope = "mixed"
     else:
-        overall_scope = (
-            "affected"
-            if (scope or str(verify_cfg.get("scope") or "full")).strip().lower() == "affected"
-            else "full"
-        )
-
-    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
-    job_dir.mkdir(parents=True, exist_ok=True)
-    verify_path = job_dir / "verify.md"
-    verify_log = job_dir / "verify.log"
+        overall_scope = configured_scope
 
     if not components:
         elapsed = int(time.monotonic() - started)
@@ -2179,10 +2241,52 @@ def run_node_ts_verify(
         base_sha = ""
     effective_no_baseline = bool(no_baseline or (base_sha and base_sha == head_sha))
 
+    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    verify_path = job_dir / "verify.md"
+    verify_log = job_dir / "verify.log"
+
+    changed: list[str] = []
+    diff_error: str | None = None
     try:
         changed = git_diff_files(wt, f"{base}...HEAD")
-    except subprocess.CalledProcessError:
-        changed = []
+    except subprocess.CalledProcessError as exc:
+        diff_error = (exc.stderr or exc.stdout or str(exc)).strip()
+
+    configured_scope = (
+        "affected"
+        if (scope or str(verify_cfg.get("scope") or "full")).strip().lower() == "affected"
+        else "full"
+    )
+    needs_diff = (not components_override) or (
+        configured_scope == "affected"
+        or any(_resolve_component_scope(verify_cfg, c, scope) == "affected" for c in (components_override or []))
+    )
+    if diff_error and needs_diff:
+        elapsed = int(time.monotonic() - started)
+        err_msg = f"git diff '{base}...HEAD' failed (cannot detect changed workspaces/tests): {diff_error}"
+        atomic_write_text(verify_log, f"verify failed at {utc_now_iso()} commit={head_sha}: {err_msg}\n")
+        atomic_write_text(
+            verify_path,
+            f"VERDICT: FAIL\n\nCommit `{head_sha}` against `{base}` ({elapsed}s) | Scope: `{configured_scope}`.\n\n## Check / runner errors\n- {err_msg}\n",
+        )
+        summary = {
+            "status": "FAIL",
+            "scope": configured_scope,
+            "head_sha": head_sha,
+            "regressions": [],
+            "known_failures": 0,
+            "pre_existing_unlisted": [],
+            "pre_check_failures": [err_msg],
+            "duration_seconds": elapsed,
+        }
+        if standalone_out is not None:
+            atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+        else:
+            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+            store.emit_event(job_id, "verify.completed", summary)
+            sync_repo_to_db(store.root)
+        return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
 
     non_doc_changed = [f for f in changed if not (f.endswith(".md") or f.startswith(("docs/", "factory/")))]
 
@@ -2202,16 +2306,7 @@ def run_node_ts_verify(
     elif unique_scopes:
         overall_scope = "mixed"
     else:
-        overall_scope = (
-            "affected"
-            if (scope or str(verify_cfg.get("scope") or "full")).strip().lower() == "affected"
-            else "full"
-        )
-
-    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
-    job_dir.mkdir(parents=True, exist_ok=True)
-    verify_path = job_dir / "verify.md"
-    verify_log = job_dir / "verify.log"
+        overall_scope = configured_scope
 
     if not selected_names:
         elapsed = int(time.monotonic() - started)

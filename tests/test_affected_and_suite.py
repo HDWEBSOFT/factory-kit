@@ -478,3 +478,80 @@ def test_node_ts_affected_discovery_and_verify_suite(tmp_path: Path, monkeypatch
     vitest_calls = [c for c in cmds_only if c[:3] == ["npx", "vitest", "run"]]
     assert len(vitest_calls) == 2
     assert not any("rbac-check.test.ts" in c for c in vitest_calls)
+
+
+def test_verify_fails_loudly_when_git_diff_base_is_missing(tmp_path: Path, monkeypatch: Any) -> None:
+    """Missing base commit must NEVER silently become `changed=[]` -> false 0-second PASS."""
+    monkeypatch.setattr("factory_kit.workflow.sync_repo_to_db", lambda _r: None)
+    missing_base = "deadbeef" * 5
+
+    # 1. python-ts
+    (tmp_path / "py").mkdir()
+    py_repo = _init_py_ts_repo(tmp_path / "py")
+    res_py = run_python_ts_verify(py_repo, "001-file-fix", py_repo, base_override=missing_base)
+    assert res_py["status"] == "FAIL"
+    assert any("git diff" in e for e in res_py["pre_check_failures"])
+    assert "VERDICT: FAIL" in (py_repo / "factory" / "jobs" / "001-file-fix" / "verify.md").read_text(encoding="utf-8")
+
+    # 2. dotnet (affected scope)
+    dn_repo = tmp_path / "dn"
+    dn_repo.mkdir()
+    _git(dn_repo, "init", "-b", "dev")
+    _git(dn_repo, "config", "user.email", "test@example.com")
+    _git(dn_repo, "config", "user.name", "Test")
+    (dn_repo / "App.sln").write_text("", encoding="utf-8")
+    (dn_repo / "factory").mkdir()
+    (dn_repo / "factory" / "config.json").write_text(
+        json.dumps(
+            {
+                "project": {"slug": "dn", "name": "DN", "stack": "dotnet", "forge": "github"},
+                "policy": {"base_branch": "dev"},
+                "verify": {"kind": "dotnet", "scope": "affected", "solution": "App.sln"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dn_repo / "factory" / "board.json").write_text(
+        json.dumps({"jobs": [{"id": "001-dn", "title": "DN", "stage": "build", "round": 1, "checks": []}]}),
+        encoding="utf-8",
+    )
+    _git(dn_repo, "add", "App.sln")
+    _git(dn_repo, "commit", "-m", "init")
+    res_dn = run_dotnet_verify(dn_repo, "001-dn", dn_repo, base_override=missing_base)
+    assert res_dn["status"] == "FAIL"
+    assert any("git diff" in e for e in res_dn["errors"])
+    assert "VERDICT: FAIL" in (dn_repo / "factory" / "jobs" / "001-dn" / "verify.md").read_text(encoding="utf-8")
+
+    # 3. node-ts
+    nt_repo = tmp_path / "nt"
+    nt_repo.mkdir()
+    _git(nt_repo, "init", "-b", "dev")
+    _git(nt_repo, "config", "user.email", "test@example.com")
+    _git(nt_repo, "config", "user.name", "Test")
+    (nt_repo / "server").mkdir()
+    (nt_repo / "server" / "a.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (nt_repo / "factory").mkdir()
+    (nt_repo / "factory" / "config.json").write_text(
+        json.dumps(
+            {
+                "project": {"slug": "nt", "name": "NT", "stack": "generic", "forge": "github"},
+                "policy": {"base_branch": "dev"},
+                "verify": {
+                    "kind": "node-ts",
+                    "scope": "affected",
+                    "components": [{"name": "server", "dir": "server"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nt_repo / "factory" / "board.json").write_text(
+        json.dumps({"jobs": [{"id": "001-nt", "title": "NT", "stage": "build", "round": 1, "checks": []}]}),
+        encoding="utf-8",
+    )
+    _git(nt_repo, "add", "server")
+    _git(nt_repo, "commit", "-m", "init")
+    res_nt = run_node_ts_verify(nt_repo, "001-nt", nt_repo, base_override=missing_base)
+    assert res_nt["status"] == "FAIL"
+    assert any("git diff" in e for e in res_nt["pre_check_failures"])
+    assert "VERDICT: FAIL" in (nt_repo / "factory" / "jobs" / "001-nt" / "verify.md").read_text(encoding="utf-8")

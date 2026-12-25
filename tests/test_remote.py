@@ -563,3 +563,50 @@ def test_sync_worktree_to_remote_updates_an_existing_runner_worktree(
     second_sha = _git(wt, "rev-parse", "HEAD")
     sync_worktree_to_remote(machine, wt, "dev")
     assert _git(runner, "rev-parse", "HEAD") == second_sha
+
+
+def test_sync_worktree_includes_advanced_base_commit_when_branch_behind_dev(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When local dev advances after a job branched off (and remote doesn't have new dev yet),
+    sync must transfer BOTH HEAD and the new base commit so `git diff <base_sha>...HEAD` succeeds on remote."""
+    repo, wt, _initial_dev, job_head = _init_git_repo_with_feature_commit(tmp_path)
+    remote = tmp_path / "remote-stale"
+    subprocess.run(["git", "clone", "-q", str(repo), str(remote)], check=True)
+
+    # Advance local `dev` (simulating another PR merging into dev after job branched off)
+    (repo / "merged_other_job.txt").write_text("job 074 merged\n", encoding="utf-8")
+    _git(repo, "add", "merged_other_job.txt")
+    _git(repo, "commit", "-q", "-m", "merge job 074 into dev")
+    new_dev_sha = _git(repo, "rev-parse", "dev")
+
+    # Confirm remote does NOT have new_dev_sha yet
+    pre_check = subprocess.run(
+        ["git", "-C", str(remote), "cat-file", "-e", f"{new_dev_sha}^{{commit}}"],
+        capture_output=True,
+    )
+    assert pre_check.returncode != 0
+
+    def local_exec(m: str, cmd: list[str], *, cwd: Any = None, **kw: Any) -> dict[str, Any]:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+    monkeypatch.setattr("factory_kit.remote.exec_remote", local_exec)
+    monkeypatch.setattr("factory_kit.remote.write_remote_bytes", lambda m, p, data, **kw: Path(p).write_bytes(data))
+    machine = {"hc_machine": "box", "root_path": str(remote), "warm_worktree": ".worktrees/_verify-runner"}
+    runner = remote / ".worktrees" / "_verify-runner"
+
+    sync_out = sync_worktree_to_remote(machine, wt, "dev")
+    assert sync_out["head_sha"] == job_head
+    assert sync_out["base_sha"] == new_dev_sha
+    assert _git(runner, "rev-parse", "HEAD") == job_head
+
+    # Both new_dev_sha and job_head exist on remote, so 3-dot diff succeeds and reports the job's real file!
+    post_check = subprocess.run(
+        ["git", "-C", str(remote), "cat-file", "-e", f"{new_dev_sha}^{{commit}}"],
+        capture_output=True,
+    )
+    assert post_check.returncode == 0
+    diff_files = _git(runner, "diff", "--name-only", f"{new_dev_sha}...HEAD").splitlines()
+    assert diff_files == ["app.txt"]
