@@ -58,9 +58,13 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
   }, [herdrAgents]);
 
   const queueStateByJob = useMemo(() => {
-    const m = new Map<string, 'active' | 'queued'>();
-    for (const e of verifyQueue?.active ?? []) m.set(`${e.project}:${e.job_id}`, 'active');
-    for (const e of verifyQueue?.queued ?? []) m.set(`${e.project}:${e.job_id}`, 'queued');
+    const m = new Map<string, { state: 'active' | 'queued'; machine?: string }>();
+    for (const e of verifyQueue?.active ?? []) m.set(`${e.project}:${e.job_id}`, { state: 'active' });
+    for (const e of verifyQueue?.queued ?? []) m.set(`${e.project}:${e.job_id}`, { state: 'queued' });
+    for (const [mid, rq] of Object.entries(verifyQueue?.remote_queues ?? {})) {
+      for (const e of rq.active ?? []) m.set(`${e.project}:${e.job_id}`, { state: 'active', machine: mid });
+      for (const e of rq.queued ?? []) m.set(`${e.project}:${e.job_id}`, { state: 'queued', machine: mid });
+    }
     return m;
   }, [verifyQueue]);
 
@@ -142,6 +146,7 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
                       }
                     >
                       verify {job.verify_status}
+                      {typeof job.verify?.machine === 'string' && job.verify.machine ? ` @${job.verify.machine}` : ''}
                     </span>
                   )}
                   {job.open_checks > 0 && (
@@ -160,11 +165,16 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
                       </span>
                     );
                   })()}
-                  {queueStateByJob.get(`${job.project}:${job.id}`) && (
-                    <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
-                      verify {queueStateByJob.get(`${job.project}:${job.id}`)}
-                    </span>
-                  )}
+                  {(() => {
+                    const q = queueStateByJob.get(`${job.project}:${job.id}`);
+                    if (!q) return null;
+                    return (
+                      <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
+                        verify {q.state}
+                        {q.machine ? ` @${q.machine}` : ''}
+                      </span>
+                    );
+                  })()}
                 </div>
               </button>
             ))}
@@ -227,6 +237,25 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
                                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
                                 )}
                                 {ag.status}
+                              </span>
+                            );
+                          })()}
+                          {(() => {
+                            const q = queueStateByJob.get(`${job.project}:${job.id}`);
+                            const verifyMachine =
+                              q?.machine ||
+                              (typeof job.verify?.machine === 'string' && job.verify.machine ? job.verify.machine : null);
+                            if (!verifyMachine) return null;
+                            return (
+                              <span
+                                title={q ? `Verify ${q.state} on ${verifyMachine}` : `Verified on ${verifyMachine}`}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                  q
+                                    ? 'bg-sky-100 font-medium text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
+                                    : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+                                }`}
+                              >
+                                @{verifyMachine}
                               </span>
                             );
                           })()}

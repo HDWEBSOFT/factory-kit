@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import secrets
+import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -36,7 +37,7 @@ from factory_kit.adapters.herdr import (
 )
 from factory_kit.adapters.tracker.base import TrackerError
 from factory_kit.backlog import collect_backlog, read_idea_document
-from factory_kit.config import load_tracker_config, utc_now_iso
+from factory_kit.config import get_machines_config, load_remote_config, load_tracker_config, utc_now_iso
 from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project, TrackerLink
 from factory_kit.db.session import create_db_engine, init_db, make_session_factory
 from factory_kit.ingest import (
@@ -48,6 +49,7 @@ from factory_kit.ingest import (
     update_repo_job_runtime,
     verify_all_repo_checks,
 )
+from factory_kit.remote import inspect_all_machines
 from factory_kit.search import search_artifacts
 from factory_kit.tracker_sync import (
     get_project_tracker_status,
@@ -320,6 +322,82 @@ def create_app(
             except Exception:
                 await asyncio.sleep(2)
 
+    machines_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+    machines_cache_ttl_s = 5.0
+
+    def _collect_machines_snapshot(*, use_cache: bool = True) -> dict[str, Any]:
+        now_m = time.monotonic()
+        if use_cache and machines_cache["data"] is not None and (now_m - float(machines_cache["ts"])) < machines_cache_ttl_s:
+            return machines_cache["data"]
+
+        base = inspect_all_machines(None)
+        by_id: dict[str, dict[str, Any]] = {}
+        for row in base.get("machines") or []:
+            mid = str(row["id"])
+            by_id[mid] = {
+                **row,
+                "projects": [],
+                "verify_queue": get_verify_queue_state(machine=mid),
+            }
+
+        with session_factory() as session:
+            projects = session.execute(select(Project).order_by(Project.slug)).scalars().all()
+            for p in projects:
+                rcfg = load_remote_config(Path(p.root_path))
+                default_vm = str(rcfg.get("verify_machine") or "").strip()
+                p_machines = rcfg.get("machines") or {}
+                for mid, m_entry in p_machines.items():
+                    if mid not in by_id:
+                        by_id[mid] = {
+                            "id": mid,
+                            "hc_machine": mid,
+                            "online": False,
+                            "status": "not_in_hc",
+                            "global_configured": False,
+                            "project_root_path": None,
+                            "verify_max_concurrent": None,
+                            "pytest_workers": None,
+                            "vitest_workers": None,
+                            "fallback_to_local": False,
+                            "projects": [],
+                            "verify_queue": get_verify_queue_state(machine=mid),
+                        }
+                    by_id[mid]["projects"].append(
+                        {
+                            "slug": p.slug,
+                            "name": p.name,
+                            "verify_default": default_vm == mid,
+                            "root_path": m_entry.get("root_path"),
+                        }
+                    )
+
+        payload = {
+            "hc_ready": bool(base.get("hc_ready", False)),
+            "hc_error": base.get("hc_error"),
+            "machines": [by_id[k] for k in sorted(by_id.keys())],
+        }
+        machines_cache["ts"] = now_m
+        machines_cache["data"] = payload
+        return payload
+
+    def _collect_combined_verify_queue() -> dict[str, Any]:
+        local_q = get_verify_queue_state()
+        remote_queues: dict[str, dict[str, Any]] = {}
+        seen_ids: set[str] = set(get_machines_config().keys())
+        with session_factory() as session:
+            projects = session.execute(select(Project)).scalars().all()
+            for p in projects:
+                rcfg = load_remote_config(Path(p.root_path))
+                seen_ids.update((rcfg.get("machines") or {}).keys())
+                vm = str(rcfg.get("verify_machine") or "").strip()
+                if vm:
+                    seen_ids.add(vm)
+        for mid in sorted(seen_ids):
+            rq = get_verify_queue_state(machine=mid)
+            if rq.get("active") or rq.get("queued"):
+                remote_queues[mid] = rq
+        return {**local_q, "remote_queues": remote_queues}
+
     async def _runtime_watch_loop() -> None:
         last_digest = ""
         while True:
@@ -328,7 +406,8 @@ def create_app(
                 continue
             try:
                 herdr = await asyncio.to_thread(herdr_status)
-                queue = await asyncio.to_thread(get_verify_queue_state)
+                queue = await asyncio.to_thread(_collect_combined_verify_queue)
+                machines_snap = await asyncio.to_thread(_collect_machines_snapshot)
                 summary = {
                     "herdr_available": herdr.get("available", False),
                     "agents": [
@@ -337,6 +416,15 @@ def create_app(
                     ],
                     "active": [(e.get("project"), e.get("job_id")) for e in queue.get("active", [])],
                     "queued": [(e.get("project"), e.get("job_id")) for e in queue.get("queued", [])],
+                    "remote_active": [
+                        (mid, e.get("project"), e.get("job_id"))
+                        for mid, rq in sorted((queue.get("remote_queues") or {}).items())
+                        for e in (rq.get("active") or [])
+                    ],
+                    "machines": [
+                        (m.get("id"), m.get("online"), m.get("status"))
+                        for m in (machines_snap.get("machines") or [])
+                    ],
                 }
                 digest = hashlib.sha256(json.dumps(summary, sort_keys=True).encode()).hexdigest()
                 if digest != last_digest:
@@ -400,7 +488,11 @@ def create_app(
 
     @app.get("/api/verify-queue")
     def api_verify_queue() -> dict[str, Any]:
-        return get_verify_queue_state()
+        return _collect_combined_verify_queue()
+
+    @app.get("/api/machines")
+    def api_machines(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        return _collect_machines_snapshot(use_cache=not refresh)
 
     @app.get("/api/projects")
     def list_projects() -> dict[str, Any]:

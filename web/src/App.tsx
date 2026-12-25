@@ -143,6 +143,12 @@ export const App: React.FC = () => {
     refetchInterval: 10000,
   });
 
+  const machinesQuery = useQuery({
+    queryKey: ['machines'],
+    queryFn: () => api.getMachines(false),
+    refetchInterval: 10000,
+  });
+
   const syncMut = useMutation({
     mutationFn: api.syncAll,
     onSuccess: () => void qc.invalidateQueries(),
@@ -228,6 +234,8 @@ export const App: React.FC = () => {
         onToggleTheme={toggleTheme}
         herdrStatus={herdrStatusQuery.data}
         verifyQueue={verifyQueueQuery.data}
+        remoteMachines={machinesQuery.data}
+        onRefreshMachines={() => void qc.fetchQuery({ queryKey: ['machines'], queryFn: () => api.getMachines(true) })}
         onOpenSearch={() => setSearchOpen(true)}
       />
 

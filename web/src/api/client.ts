@@ -10,6 +10,7 @@ import type {
   JobSummary,
   ProjectSummary,
   ProjectTrackerStatus,
+  RemoteMachinesResponse,
   SearchResponse,
   StatsResponse,
   VerifyQueueState,
@@ -122,6 +123,8 @@ export const api = {
   syncAll: () => fetchJson('/api/sync-all', { method: 'POST' }),
   getHerdrStatus: () => fetchJson<HerdrStatusResponse>('/api/herdr/status'),
   getVerifyQueue: () => fetchJson<VerifyQueueState>('/api/verify-queue'),
+  getMachines: (refresh = false) =>
+    fetchJson<RemoteMachinesResponse>(refresh ? '/api/machines?refresh=true' : '/api/machines'),
   getJobAgent: (project: string, jobId: string) =>
     fetchJson<JobAgentResponse>(`/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/agent`),
   bindJobAgent: (project: string, jobId: string, paneId: string | null) =>
@@ -206,6 +209,7 @@ export function useBoardStream(): boolean {
     es.addEventListener('runtime.updated', () => {
       void qc.invalidateQueries({ queryKey: ['herdr-status'] });
       void qc.invalidateQueries({ queryKey: ['verify-queue'] });
+      void qc.invalidateQueries({ queryKey: ['machines'] });
       void qc.invalidateQueries({ queryKey: ['job-agent'] });
     });
     es.onerror = () => setConnected(false);

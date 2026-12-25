@@ -107,9 +107,38 @@ export interface VerifyQueueEntry {
 }
 
 export interface VerifyQueueState {
+  machine?: string | null;
   max_concurrent: number;
   active: VerifyQueueEntry[];
   queued: VerifyQueueEntry[];
+  remote_queues?: Record<string, VerifyQueueState>;
+}
+
+export interface RemoteMachineProjectRef {
+  slug: string;
+  name: string;
+  verify_default: boolean;
+  root_path?: string | null;
+}
+
+export interface RemoteMachineInfo {
+  id: string;
+  hc_machine: string;
+  online: boolean;
+  status: string;
+  global_configured: boolean;
+  verify_max_concurrent: number | null;
+  pytest_workers: string | null;
+  vitest_workers: string | null;
+  fallback_to_local: boolean;
+  projects: RemoteMachineProjectRef[];
+  verify_queue: VerifyQueueState;
+}
+
+export interface RemoteMachinesResponse {
+  hc_ready: boolean;
+  hc_error: string | null;
+  machines: RemoteMachineInfo[];
 }
 
 export interface JobAgentResponse {

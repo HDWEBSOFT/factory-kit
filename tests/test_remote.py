@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from factory_kit.remote import (
     create_git_bundle,
     pull_builder_commits_from_remote,
     run_remote_verify,
+    sync_worktree_to_remote,
 )
 from factory_kit.verify_queue import acquire_verify_slot, get_verify_queue_state
 from factory_kit.workflow import workflow_init_job
@@ -178,7 +180,7 @@ def test_run_remote_verify_syncs_runs_pulls_results_and_cleans_up(
 ) -> None:
     _setup_home(tmp_path, monkeypatch)
     repo, wt, _base_sha, head_sha = _init_git_repo_with_feature_commit(tmp_path)
-    init_out = workflow_init_job(repo, slug="demo", title="Demo job", sync_db=False)
+    init_out = workflow_init_job(repo, slug="files-storage-key-index", title="Demo job", sync_db=False)
     job_id = init_out["id"]
 
     remote_files: dict[str, str] = {}
@@ -255,6 +257,9 @@ def test_run_remote_verify_syncs_runs_pulls_results_and_cleans_up(
     assert len(calls["written_bytes"]) == 1
     assert calls["spawned"][0]["machine"] == "worker-box"
     assert calls["killed"] == ["worker-box/t15"]
+    # hc rejects names over 32 characters; the random token must survive shortening
+    assert re.fullmatch(r"fkv-001-files-storage-[0-9a-f]{10}", calls["spawned"][0]["name"])
+    assert len(calls["spawned"][0]["name"]) <= 32
 
     # Local artifacts and board.json updated
     local_md = repo / "factory" / "jobs" / job_id / "verify.md"
@@ -476,3 +481,85 @@ def test_create_git_bundle_with_remote_tips_handles_stale_remote_dev(tmp_path: P
     assert _git(remote_clone, "rev-parse", "FETCH_HEAD") == c3_sha
     # Both C2 (base_sha) and C3 (head_sha) are now in remote's object store!
     assert _git(remote_clone, "diff", "--name-only", f"{c2_sha}...{c3_sha}") == "feat3.txt"
+
+
+def test_api_machines_and_combined_verify_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from factory_kit.server import create_app
+
+    _setup_home(tmp_path, monkeypatch)
+    repo, _wt, _b, _h = _init_git_repo_with_feature_commit(tmp_path)
+    register_project_in_config(
+        {
+            "slug": "demo-repo",
+            "name": "Demo Repo",
+            "root_path": str(repo),
+            "stack": "generic",
+            "forge": "manual",
+            "base_branch": "dev",
+        }
+    )
+
+    monkeypatch.setattr("factory_kit.remote.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr(
+        "factory_kit.remote.list_machines",
+        lambda: [{"name": "worker-box", "status": "connected", "online": True, "raw": {}}],
+    )
+
+    db_url = f"sqlite:///{tmp_path / 'api-test.db'}"
+    app = create_app(database_url=db_url, watch=False)
+    with TestClient(app) as client:
+        with acquire_verify_slot("demo-repo", "001-demo", "/wt/1", machine="worker-box", max_concurrent=2, poll_ms=50):
+            r_m = client.get("/api/machines")
+            assert r_m.status_code == 200
+            data = r_m.json()
+            assert data["hc_ready"] is True
+            assert len(data["machines"]) == 1
+            m = data["machines"][0]
+            assert m["id"] == "worker-box"
+            assert m["online"] is True
+            assert m["pytest_workers"] == "6"
+            assert m["projects"] == [
+                {
+                    "slug": "demo-repo",
+                    "name": "Demo Repo",
+                    "verify_default": True,
+                    "root_path": "/srv/repos/demo-repo",
+                }
+            ]
+            assert len(m["verify_queue"]["active"]) == 1
+            assert m["verify_queue"]["active"][0]["job_id"] == "001-demo"
+
+            r_q = client.get("/api/verify-queue")
+            assert r_q.status_code == 200
+            q_data = r_q.json()
+            assert "worker-box" in q_data["remote_queues"]
+            assert q_data["remote_queues"]["worker-box"]["active"][0]["job_id"] == "001-demo"
+
+
+def test_sync_worktree_to_remote_updates_an_existing_runner_worktree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second sync reuses the runner worktree, which has no FETCH_HEAD of its own."""
+    _repo, wt, _base_sha, first_sha = _init_git_repo_with_feature_commit(tmp_path)
+    remote = tmp_path / "remote"
+    subprocess.run(["git", "clone", "-q", str(_repo), str(remote)], check=True)
+
+    def local_exec(m: str, cmd: list[str], *, cwd: Any = None, **kw: Any) -> dict[str, Any]:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+    monkeypatch.setattr("factory_kit.remote.exec_remote", local_exec)
+    monkeypatch.setattr("factory_kit.remote.write_remote_bytes", lambda m, p, data, **kw: Path(p).write_bytes(data))
+    machine = {"hc_machine": "box", "root_path": str(remote), "warm_worktree": ".worktrees/_verify-runner"}
+    runner = remote / ".worktrees" / "_verify-runner"
+
+    assert sync_worktree_to_remote(machine, wt, "dev")["head_sha"] == first_sha
+    assert _git(runner, "rev-parse", "HEAD") == first_sha
+
+    _git(wt, "commit", "-q", "--allow-empty", "-m", "second change")
+    second_sha = _git(wt, "rev-parse", "HEAD")
+    sync_worktree_to_remote(machine, wt, "dev")
+    assert _git(runner, "rev-parse", "HEAD") == second_sha
