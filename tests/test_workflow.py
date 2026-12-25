@@ -169,7 +169,7 @@ def test_checks_known_failures_and_cli_transition_warning(tmp_path: Path, monkey
     def _deny_config(_session):
         raise PermissionError("Operation not permitted: config.toml")
 
-    monkeypatch.setattr("factory_kit.workflow.sync_projects_from_config", _deny_config)
+    monkeypatch.setattr("factory_kit.workflow.checks.sync_projects_from_config", _deny_config)
     res_one = workflow_update_check(tmp_path, j1, "AC3", "verified")
     assert res_one["open_remaining"] == 1
     assert res_one["db_sync_skipped"] is True

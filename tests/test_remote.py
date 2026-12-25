@@ -290,7 +290,7 @@ def test_dispatch_remote_reviewer_and_pull_builder_commits(
     # Create a spec.md locally so staging copies it
     (repo / "factory" / "jobs" / job_id / "spec.md").write_text("# Spec\n\n## Acceptance criteria\n- [ ] AC1\n", encoding="utf-8")
 
-    monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
     monkeypatch.setattr("factory_kit.remote.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
     monkeypatch.setattr(
         "factory_kit.remote.get_machine_status",
@@ -307,7 +307,7 @@ def test_dispatch_remote_reviewer_and_pull_builder_commits(
     wait_calls = {"n": 0}
 
     monkeypatch.setattr(
-        "factory_kit.dispatch.sync_worktree_to_remote",
+        "factory_kit.dispatch.runner.sync_worktree_to_remote",
         lambda m_info, src, base, **kw: {
             "remote_worktree": "/srv/repos/demo-repo/.worktrees/_verify-runner",
             "head_sha": head_sha,
@@ -316,27 +316,31 @@ def test_dispatch_remote_reviewer_and_pull_builder_commits(
         },
     )
     monkeypatch.setattr(
-        "factory_kit.dispatch.write_remote_file",
+        "factory_kit.dispatch.brief.write_remote_file",
         lambda m, p, c, **kw: remote_files.__setitem__(p, c),
     )
     monkeypatch.setattr(
-        "factory_kit.dispatch.read_remote_file",
+        "factory_kit.dispatch.runner.write_remote_file",
+        lambda m, p, c, **kw: remote_files.__setitem__(p, c),
+    )
+    monkeypatch.setattr(
+        "factory_kit.dispatch.runner.read_remote_file",
         lambda m, p, **kw: remote_files[p],
     )
     monkeypatch.setattr(
-        "factory_kit.dispatch.remote_path_exists",
+        "factory_kit.dispatch.runner.remote_path_exists",
         lambda m, p, **kw: p in remote_files,
     )
     monkeypatch.setattr(
-        "factory_kit.dispatch.exec_remote",
+        "factory_kit.dispatch.runner.exec_remote",
         lambda m, cmd, **kw: {"ok": True, "returncode": 0, "stdout": "", "stderr": ""},
     )
     monkeypatch.setattr(
-        "factory_kit.dispatch.spawn_worker_terminal",
+        "factory_kit.dispatch.runner.spawn_worker_terminal",
         lambda **kw: {"address": "worker-box/t88", "name": kw["name"], "state": "live", "status": "idle"},
     )
     monkeypatch.setattr(
-        "factory_kit.dispatch.get_terminal",
+        "factory_kit.dispatch.runner.get_terminal",
         lambda t, **kw: {"address": t, "state": "live", "status": "idle"},
     )
 
@@ -354,10 +358,10 @@ def test_dispatch_remote_reviewer_and_pull_builder_commits(
             remote_files[f"{stage_dir}/r1-principal.done"] = "DONE\n"
         return {"ok": True, "reason": "settled", "status": "idle", "state": "live"}
 
-    monkeypatch.setattr("factory_kit.dispatch.send_terminal_text", fake_send)
-    monkeypatch.setattr("factory_kit.dispatch.wait_terminal", fake_wait)
+    monkeypatch.setattr("factory_kit.dispatch.runner.send_terminal_text", fake_send)
+    monkeypatch.setattr("factory_kit.dispatch.runner.wait_terminal", fake_wait)
     monkeypatch.setattr(
-        "factory_kit.dispatch.kill_terminal",
+        "factory_kit.dispatch.runner.kill_terminal",
         lambda t, **kw: killed.append(t) or {"ok": True, "address": t, "killed": True, "removed": True, "errors": []},
     )
 

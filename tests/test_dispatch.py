@@ -115,8 +115,8 @@ def test_plan_route_precedence_save_and_transition_preserves_route(
         },
     )
 
-    monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
-    monkeypatch.setattr("factory_kit.dispatch._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr("factory_kit.dispatch.routing._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
 
     init_out = workflow_init_job(
         repo,
@@ -173,8 +173,8 @@ def test_plan_route_codex_auto_no_daemon_remote_guard_and_fallback(
             },
         },
     )
-    monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
-    monkeypatch.setattr("factory_kit.dispatch._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr("factory_kit.dispatch.routing._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
 
     plan = plan_route(repo, profile="codex-test")
     assert plan["ready"] is True
@@ -192,7 +192,7 @@ def test_plan_route_codex_auto_no_daemon_remote_guard_and_fallback(
         runtimes={"codex-bare": {"argv": ["codex", "--no-daemon"], "kind": "codex"}},
         dispatch={"fallback_to_inline": True},
     )
-    monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: None)
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: None)
     fb_plan = plan_route(repo, profile="codex-test")
     assert fb_plan["ready"] is True
     assert fb_plan["roles"]["principal"]["mode"] == "inline"
@@ -215,8 +215,8 @@ def test_dispatch_inline_noop_and_dry_run_renders_brief(
             "profiles": {"inline": {}, "cross-review": {"principal": "codex"}},
         },
     )
-    monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
-    monkeypatch.setattr("factory_kit.dispatch._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr("factory_kit.dispatch.routing._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
 
     init_out = workflow_init_job(repo, slug="demo-feat", title="Demo feat", sync_db=False)
     job_id = init_out["id"]
@@ -267,8 +267,8 @@ def test_dispatch_role_herdr_lifecycle_closes_pane_and_handles_blocked(
             "profiles": {"inline": {}, "cross-review": {"principal": "codex"}},
         },
     )
-    monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
-    monkeypatch.setattr("factory_kit.dispatch._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr("factory_kit.dispatch.routing._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
 
     init_out = workflow_init_job(repo, slug="files-storage-key-index", title="Review test", sync_db=False)
     job_id = init_out["id"]
@@ -310,13 +310,13 @@ def test_dispatch_role_herdr_lifecycle_closes_pane_and_handles_blocked(
         calls["notified"].append((title, body))
         return True
 
-    monkeypatch.setattr("factory_kit.dispatch.spawn_worker_terminal", fake_spawn)
-    monkeypatch.setattr("factory_kit.dispatch.get_terminal", fake_get)
-    monkeypatch.setattr("factory_kit.dispatch.wait_terminal", fake_wait)
-    monkeypatch.setattr("factory_kit.dispatch.send_terminal_text", fake_send)
-    monkeypatch.setattr("factory_kit.dispatch.kill_terminal", fake_kill)
-    monkeypatch.setattr("factory_kit.dispatch.notify", fake_notify)
-    monkeypatch.setattr("factory_kit.dispatch.time.sleep", lambda _s: None)
+    monkeypatch.setattr("factory_kit.dispatch.runner.spawn_worker_terminal", fake_spawn)
+    monkeypatch.setattr("factory_kit.dispatch.runner.get_terminal", fake_get)
+    monkeypatch.setattr("factory_kit.dispatch.runner.wait_terminal", fake_wait)
+    monkeypatch.setattr("factory_kit.dispatch.runner.send_terminal_text", fake_send)
+    monkeypatch.setattr("factory_kit.dispatch.runner.kill_terminal", fake_kill)
+    monkeypatch.setattr("factory_kit.dispatch.runner.notify", fake_notify)
+    monkeypatch.setattr("factory_kit.dispatch.runner.time.sleep", lambda _s: None)
 
     res = dispatch_role(repo, job_id, role="principal", round_num=1, worktree=wt)
     assert res["ok"] is True
