@@ -6,7 +6,6 @@ import argparse
 import json
 import sys
 
-from factory_kit import __version__
 from factory_kit.adapters.herdr import HerdrError
 from factory_kit.adapters.tracker.base import TrackerError
 from factory_kit.cli.common import parse_bool_flag
@@ -24,6 +23,7 @@ from factory_kit.cli.setup_cmds import (
     cmd_search,
     cmd_serve,
     cmd_stats,
+    cmd_version,
 )
 from factory_kit.cli.tracker_cmds import cmd_sync, cmd_tracker
 from factory_kit.cli.verify_cmds import cmd_verify, cmd_verify_suite
@@ -49,13 +49,19 @@ from factory_kit.cli.workflow_cmds import (
     cmd_verify_check,
 )
 from factory_kit.dispatch import VALID_ROLES
+from factory_kit.version import format_version_string
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="factory-kit", description="Shared multi-project factory control plane")
-    parser.add_argument("--version", action="version", version=f"factory-kit {__version__}")
+    parser.add_argument("--version", action="version", version=format_version_string())
     parser.add_argument("--root", help="Explicit target repository root")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ver = sub.add_parser("version", help="Show installed factory-kit version, commit SHA, and optional remote sync status")
+    p_ver.add_argument("--remotes", action="store_true", help="Also query configured remote `hc` machines and compare commits")
+    p_ver.add_argument("--project", help="Optional project slug for project-specific remote machine binary overrides")
+    p_ver.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_init = sub.add_parser("init", help="Auto-detect stack/forge and initialize factory/ in a repo")
     p_init.add_argument("path", nargs="?", default=".", help="Target repo path (default: .)")
@@ -388,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 DISPATCH = {
+    "version": cmd_version,
     "init": cmd_init,
     "register": cmd_register,
     "install": cmd_install,

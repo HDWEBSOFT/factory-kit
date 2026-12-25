@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from factory_kit import __version__
 from factory_kit.adapters.herdr import herdr_sidebar_snippet, herdr_status
-from factory_kit.cli.common import _ensure_git_info_exclude, _format_duration, _templates_root
+from factory_kit.cli.common import _ensure_git_info_exclude, _format_duration, _resolve_repo_for_cli, _templates_root
 from factory_kit.config import (
     build_repo_config_dict,
     detect_project,
@@ -38,6 +38,7 @@ from factory_kit.herdr_mod import herdr_mod_status, install_herdr_mod, uninstall
 from factory_kit.ingest import ingest_all, ingest_project, sync_projects_from_config
 from factory_kit.search import search_artifacts
 from factory_kit.verify_queue import get_verify_queue_state
+from factory_kit.version import check_remote_versions, get_version_info
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -429,8 +430,14 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             for p in projects
         ]
 
+    vinfo = get_version_info()
     report = {
         "version": __version__,
+        "version_display": vinfo["display"],
+        "commit": vinfo["commit"],
+        "commit_short": vinfo["commit_short"],
+        "dirty": vinfo["dirty"],
+        "install_mode": vinfo["install_mode"],
         "home_dir": str(get_home_dir()),
         "config_file": str(get_config_path()),
         "database_url": get_database_url(),
@@ -661,6 +668,52 @@ def cmd_list_checks(args: argparse.Namespace) -> int:
         print(f"  - [{item['status']}] {item['ac']}: {item['text']}")
         if item["how"]:
             print(f"    how: {item['how']}")
+    return 0
+
+
+def cmd_version(args: argparse.Namespace) -> int:
+    info = get_version_info()
+    remotes: list[dict[str, Any]] | None = None
+    if getattr(args, "remotes", False):
+        root: Path | None = None
+        try:
+            root = _resolve_repo_for_cli(args.root, getattr(args, "project", None))
+        except Exception:
+            root = None
+        remotes = check_remote_versions(info, root=root)
+
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = dict(info)
+        if remotes is not None:
+            payload["remotes"] = remotes
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"factory-kit {info['display']}")
+    print(f"  install_mode: {info['install_mode']}")
+    if info.get("commit"):
+        dirty_tag = " (dirty)" if info.get("dirty") else ""
+        print(f"  commit:       {info['commit']}{dirty_tag}")
+    print(f"  python:       {info['python']}")
+    print(f"  package:      {info['package_path']}")
+
+    if remotes is not None:
+        if not remotes:
+            print("  remotes:      none configured")
+        else:
+            print("  remotes:")
+            for r in remotes:
+                if not r["online"]:
+                    print(f"    - {r['id']} (hc={r['hc_machine']}): {r['status']}")
+                    continue
+                sync_label = (
+                    "in_sync"
+                    if r["in_sync"] is True
+                    else ("out_of_sync" if r["in_sync"] is False else "unknown")
+                )
+                print(f"    - {r['id']} (hc={r['hc_machine']}): {r['display']} [{sync_label}]")
+                if r.get("upgrade_cmd"):
+                    print(f"      upgrade: {r['upgrade_cmd']}")
     return 0
 
 

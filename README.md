@@ -151,6 +151,7 @@ base_branch = "origin/dev"
 | `factory-kit serve` | Run the FastAPI dashboard and live SSE server in the foreground |
 | `factory-kit daemon <install\|status\|restart\|logs\|uninstall>` | Manage the always-on macOS `launchd` background service |
 | `factory-kit open` | Open the dashboard in your default browser |
+| `factory-kit version [--remotes] [--json]` | Show version, commit SHA, install mode, and compare against remote `hc` machines |
 | `factory-kit doctor` | Inspect toolchains, DB, projects, daemon, Herdr bridge/mod, and verify queue |
 | `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
 | `factory-kit verify <job_id> --worktree <path> [--full\|--affected] [--local\|--machine <id>]` | Run stack-aware verification (`full` or diff-`affected`, local or remote `hc` machine) |
