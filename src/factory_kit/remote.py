@@ -184,14 +184,66 @@ def _git_run(cwd: Path, args: list[str], *, check: bool = True) -> subprocess.Co
     )
 
 
+def _list_remote_commit_tips(hc_machine: str, remote_root: str, *, limit: int = 40) -> list[str]:
+    """Query the remote repo's recent commit tips so we can compute a minimal delta bundle."""
+    res = exec_remote(
+        hc_machine,
+        [
+            "git",
+            "-C",
+            remote_root,
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(objectname)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ],
+        timeout=15.0,
+    )
+    if not res["ok"]:
+        return []
+    seen: set[str] = set()
+    tips: list[str] = []
+    for raw in (res["stdout"] or "").splitlines():
+        sha = raw.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}", sha) and sha not in seen:
+            seen.add(sha)
+            tips.append(sha)
+            if len(tips) >= limit:
+                break
+    return tips
+
+
+def _filter_local_commits(wt: Path, shas: list[str]) -> list[str]:
+    """Return subset of `shas` that exist as commits in the local repository."""
+    if not shas:
+        return []
+    proc = subprocess.run(
+        ["git", "-C", str(wt), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input="\n".join(shas) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    found: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[1] == "commit":
+            found.append(parts[0])
+    return found
+
+
 def create_git_bundle(
     local_worktree: Path,
     base_ref: str,
     *,
     head_ref: str = "HEAD",
+    exclude_commits: list[str] | None = None,
     force_full: bool = False,
 ) -> dict[str, Any]:
-    """Build an incremental `<base>..HEAD` git bundle (or full `HEAD` fallback) as raw bytes."""
+    """Build a minimal delta git bundle (excluding commits already on remote, or `base..HEAD`)."""
     wt = local_worktree.expanduser().resolve()
     head_sha = _git_run(wt, ["rev-parse", head_ref]).stdout.strip()
     base_sha: str | None = None
@@ -200,10 +252,30 @@ def create_git_bundle(
     except subprocess.CalledProcessError:
         base_sha = None
 
+    common_excludes = _filter_local_commits(wt, list(exclude_commits or [])) if not force_full else []
+
+    if common_excludes and head_sha in common_excludes and (base_sha is None or base_sha in common_excludes):
+        return {
+            "bytes": b"",
+            "size_bytes": 0,
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "incremental": True,
+            "already_present": True,
+        }
+
     with tempfile.TemporaryDirectory(prefix="fk-bundle-") as tmpdir:
         bundle_path = Path(tmpdir) / "sync.bundle"
         incremental = False
-        if not force_full and base_sha and base_sha != head_sha:
+        if not force_full and common_excludes:
+            rev_args = [head_ref, *[f"^{sha}" for sha in common_excludes]]
+            cnt_proc = _git_run(wt, ["rev-list", "--count", *rev_args], check=False)
+            if cnt_proc.returncode == 0 and int((cnt_proc.stdout or "0").strip() or "0") > 0:
+                proc = _git_run(wt, ["bundle", "create", str(bundle_path), *rev_args], check=False)
+                if proc.returncode == 0 and bundle_path.exists():
+                    incremental = True
+
+        if not incremental and not force_full and base_sha and base_sha != head_sha:
             # Verify there is at least one commit in base..HEAD before building incremental bundle
             cnt_proc = _git_run(wt, ["rev-list", "--count", f"{base_sha}..{head_sha}"], check=False)
             if cnt_proc.returncode == 0 and int((cnt_proc.stdout or "0").strip() or "0") > 0:
@@ -222,6 +294,7 @@ def create_git_bundle(
         "head_sha": head_sha,
         "base_sha": base_sha,
         "incremental": incremental,
+        "already_present": False,
     }
 
 
@@ -240,7 +313,7 @@ def sync_worktree_to_remote(
     branch_name: str | None = None,
     sync_known_failures: Path | None = None,
 ) -> dict[str, Any]:
-    """Push local worktree HEAD via git bundle and update a warm remote worktree (`git clean -fd`)."""
+    """Push local worktree HEAD via minimal delta git bundle and update a warm remote worktree (`git clean -fd`)."""
     hc_machine = machine_info["hc_machine"]
     remote_root = machine_info["root_path"]
     wt_rel = worktree_rel or machine_info["warm_worktree"]
@@ -248,34 +321,40 @@ def sync_worktree_to_remote(
     token = secrets.token_hex(6)
     remote_bundle = f"/tmp/fk-bundle-{token}.bundle"
 
-    bundle = create_git_bundle(local_worktree, base_ref, force_full=False)
+    remote_tips = _list_remote_commit_tips(hc_machine, remote_root)
+    bundle = create_git_bundle(local_worktree, base_ref, exclude_commits=remote_tips, force_full=False)
     head_sha = bundle["head_sha"]
     base_sha = bundle["base_sha"]
 
-    def _run_remote_checkout(bundle_bytes: bytes) -> dict[str, Any]:
-        write_remote_bytes(hc_machine, remote_bundle, bundle_bytes, timeout=90.0)
+    def _run_remote_checkout(bundle_bytes: bytes, *, already_present: bool = False) -> dict[str, Any]:
+        target_ref = head_sha if already_present else "FETCH_HEAD"
+        if not already_present:
+            write_remote_bytes(hc_machine, remote_bundle, bundle_bytes, timeout=90.0)
         base_branch_short = base_ref.split("/", 1)[1] if base_ref.startswith("origin/") else base_ref
         checkout_stmt = (
-            f"git -C {shlex.quote(remote_wt)} checkout -B {shlex.quote(branch_name)} FETCH_HEAD"
+            f"git -C {shlex.quote(remote_wt)} checkout -B {shlex.quote(branch_name)} {target_ref}"
             if branch_name
-            else f"git -C {shlex.quote(remote_wt)} checkout --detach FETCH_HEAD"
+            else f"git -C {shlex.quote(remote_wt)} checkout --detach {target_ref}"
         )
         add_wt_stmt = (
-            f"git -C {shlex.quote(remote_root)} worktree add -B {shlex.quote(branch_name)} {shlex.quote(remote_wt)} FETCH_HEAD"
+            f"git -C {shlex.quote(remote_root)} worktree add -B {shlex.quote(branch_name)} {shlex.quote(remote_wt)} {target_ref}"
             if branch_name
-            else f"git -C {shlex.quote(remote_root)} worktree add --detach {shlex.quote(remote_wt)} FETCH_HEAD"
+            else f"git -C {shlex.quote(remote_root)} worktree add --detach {shlex.quote(remote_wt)} {target_ref}"
         )
-        base_check_stmt = ""
-        if base_sha:
-            base_check_stmt = (
-                f"if ! git -C {shlex.quote(remote_root)} cat-file -e {shlex.quote(base_sha)}^{{commit}} 2>/dev/null; then "
-                f"git -C {shlex.quote(remote_root)} fetch --quiet origin {shlex.quote(base_branch_short)} 2>/dev/null || true; "
-                "fi; "
-            )
+        fetch_stmt = ""
+        if not already_present:
+            base_check_stmt = ""
+            if base_sha and not remote_tips:
+                base_check_stmt = (
+                    f"if ! git -C {shlex.quote(remote_root)} cat-file -e {shlex.quote(base_sha)}^{{commit}} 2>/dev/null; then "
+                    f"git -C {shlex.quote(remote_root)} fetch --quiet origin {shlex.quote(base_branch_short)} 2>/dev/null || true; "
+                    "fi; "
+                )
+            fetch_stmt = f"{base_check_stmt}git -C {shlex.quote(remote_root)} fetch --quiet {shlex.quote(remote_bundle)} HEAD; "
+
         script = (
             "set -e; "
-            f"{base_check_stmt}"
-            f"git -C {shlex.quote(remote_root)} fetch --quiet {shlex.quote(remote_bundle)} HEAD; "
+            f"{fetch_stmt}"
             f"if [ -e {shlex.quote(remote_wt)}/.git ]; then "
             f"  git -C {shlex.quote(remote_wt)} reset --hard --quiet; "
             f"  git -C {shlex.quote(remote_wt)} clean -fd -q; "
@@ -289,11 +368,11 @@ def sync_worktree_to_remote(
         return exec_remote(hc_machine, ["sh", "-c", script], cwd=remote_root, timeout=120.0)
 
     try:
-        res = _run_remote_checkout(bundle["bytes"])
+        res = _run_remote_checkout(bundle["bytes"], already_present=bool(bundle.get("already_present")))
         if not res["ok"] and bundle["incremental"]:
-            # Base commit was absent on remote even after best-effort fetch: retry with full HEAD bundle
+            # Fallback to full HEAD bundle (streamed in 2 MiB chunks) if delta prerequisites are missing
             full_bundle = create_git_bundle(local_worktree, base_ref, force_full=True)
-            res = _run_remote_checkout(full_bundle["bytes"])
+            res = _run_remote_checkout(full_bundle["bytes"], already_present=False)
             bundle = full_bundle
         if not res["ok"]:
             raise RemoteExecutionError(
@@ -322,6 +401,7 @@ def sync_worktree_to_remote(
     return {
         "remote_worktree": remote_wt,
         "head_sha": head_sha,
+        "base_sha": base_sha,
         "bundle_bytes": bundle["size_bytes"],
         "incremental": bundle["incremental"],
     }
@@ -455,7 +535,7 @@ def _extract_fallback_commands(policy: dict[str, Any], pytest_workers: str | Non
     if kind == "python-ts":
         cmds = []
         pw = f"-n {shlex.quote(str(pytest_workers))}" if pytest_workers else ""
-        cmds.append(f"cd backend && (.venv/bin/pytest {pw} || pytest {pw})".strip())
+        cmds.append(f"cd backend && if [ -x .venv/bin/pytest ]; then .venv/bin/pytest {pw}; else pytest {pw}; fi".strip())
         vw = f"--maxWorkers={shlex.quote(str(vitest_workers))}" if vitest_workers else ""
         cmds.append(f"cd frontend && npm test -- --run {vw}".strip())
         return cmds
@@ -519,6 +599,7 @@ def run_remote_verify(
         )
         remote_wt = sync_info["remote_worktree"]
         head_sha = sync_info["head_sha"]
+        eff_remote_base = sync_info.get("base_sha") or base
 
         token = secrets.token_hex(5)
         remote_stage = f"/tmp/fk-verify-{slug}-{job_id}-{token}"
@@ -550,7 +631,7 @@ def run_remote_verify(
                 "--local",
                 "--uncapped-workers",
                 "--base",
-                base,
+                eff_remote_base,
                 "--timeout",
                 str(eff_timeout),
             ]

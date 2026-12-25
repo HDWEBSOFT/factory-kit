@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -1175,50 +1176,156 @@ def read_remote_file(machine: str, remote_path: str, *, timeout: float = 20.0) -
     return proc.stdout
 
 
-def write_remote_bytes(machine: str, remote_path: str, data: bytes, *, timeout: float = 60.0) -> None:
-    """Binary-safe remote file write over `hc exec -i` using base64 + Python 3."""
-    b64 = base64.b64encode(data).decode("ascii")
-    py_script = (
-        "import base64, pathlib, sys; "
-        "p = pathlib.Path(sys.argv[1]); "
-        "p.parent.mkdir(parents=True, exist_ok=True); "
-        "p.write_bytes(base64.b64decode(sys.stdin.read()))"
-    )
-    res = exec_remote(
-        machine,
-        ["python3", "-c", py_script, str(remote_path)],
-        stdin_text=b64,
-        timeout=timeout,
-    )
-    if not res["ok"]:
-        raise HerdrError(
-            f"Remote binary write failed for {machine}:{remote_path}: {res['stderr'].strip() or res['stdout'].strip()}",
-            code="remote_write_failed",
-            status_code=502,
+REMOTE_CHUNK_BYTES: int = 2 * 1024 * 1024  # 2 MiB raw (~2.67 MiB base64, safely under hc's 8 MB RPC cap)
+
+
+def write_remote_bytes(
+    machine: str,
+    remote_path: str,
+    data: bytes,
+    *,
+    timeout: float = 60.0,
+    chunk_size: int = REMOTE_CHUNK_BYTES,
+) -> None:
+    """Binary-safe, chunked remote file write over `hc exec -i` using base64 + Python 3.
+
+    Payloads larger than `chunk_size` are streamed in chunks to a temporary sibling file
+    and atomically moved into place so large git bundles never hit `hc`'s 8 MB RPC limit.
+    """
+    eff_chunk = max(64 * 1024, int(chunk_size))
+    if len(data) <= eff_chunk:
+        b64 = base64.b64encode(data).decode("ascii")
+        py_script = (
+            "import base64, pathlib, sys; "
+            "p = pathlib.Path(sys.argv[1]); "
+            "p.parent.mkdir(parents=True, exist_ok=True); "
+            "p.write_bytes(base64.b64decode(sys.stdin.read()))"
         )
+        res = exec_remote(
+            machine,
+            ["python3", "-c", py_script, str(remote_path)],
+            stdin_text=b64,
+            timeout=timeout,
+        )
+        if not res["ok"]:
+            raise HerdrError(
+                f"Remote binary write failed for {machine}:{remote_path}: {res['stderr'].strip() or res['stdout'].strip()}",
+                code="remote_write_failed",
+                status_code=502,
+            )
+        return
 
-
-def read_remote_bytes(machine: str, remote_path: str, *, timeout: float = 60.0) -> bytes:
-    """Binary-safe remote file read over `hc exec` using base64 + Python 3."""
-    py_script = (
-        "import base64, pathlib, sys; "
-        "sys.stdout.write(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode('ascii'))"
+    tmp_path = f"{remote_path}.fkpart-{secrets.token_hex(4)}"
+    py_chunk = (
+        "import base64, pathlib, sys\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "mode = sys.argv[2]\n"
+        "p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "chunk = base64.b64decode(sys.stdin.read())\n"
+        "with p.open(mode) as fh:\n"
+        "    fh.write(chunk)\n"
     )
-    res = exec_remote(
+    try:
+        for offset in range(0, len(data), eff_chunk):
+            part = data[offset : offset + eff_chunk]
+            mode = "wb" if offset == 0 else "ab"
+            b64 = base64.b64encode(part).decode("ascii")
+            res = exec_remote(
+                machine,
+                ["python3", "-c", py_chunk, tmp_path, mode],
+                stdin_text=b64,
+                timeout=timeout,
+            )
+            if not res["ok"]:
+                raise HerdrError(
+                    f"Remote chunked write failed for {machine}:{remote_path} at offset {offset}: "
+                    f"{res['stderr'].strip() or res['stdout'].strip()}",
+                    code="remote_write_failed",
+                    status_code=502,
+                )
+        mv_res = exec_remote(
+            machine,
+            ["python3", "-c", "import os, sys; os.replace(sys.argv[1], sys.argv[2])", tmp_path, str(remote_path)],
+            timeout=20.0,
+        )
+        if not mv_res["ok"]:
+            raise HerdrError(
+                f"Remote finalize rename failed for {machine}:{remote_path}: "
+                f"{mv_res['stderr'].strip() or mv_res['stdout'].strip()}",
+                code="remote_write_failed",
+                status_code=502,
+            )
+    except Exception:
+        try:
+            exec_remote(machine, ["rm", "-f", tmp_path], timeout=10.0)
+        except HerdrError:
+            pass
+        raise
+
+
+def read_remote_bytes(
+    machine: str,
+    remote_path: str,
+    *,
+    timeout: float = 60.0,
+    chunk_size: int = REMOTE_CHUNK_BYTES,
+) -> bytes:
+    """Binary-safe, chunked remote file read over `hc exec` using base64 + Python 3."""
+    eff_chunk = max(64 * 1024, int(chunk_size))
+    size_res = exec_remote(
         machine,
-        ["python3", "-c", py_script, str(remote_path)],
-        timeout=timeout,
+        ["python3", "-c", "import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)", str(remote_path)],
+        timeout=15.0,
     )
-    if not res["ok"]:
+    if not size_res["ok"]:
         raise HerdrError(
-            f"Remote binary read failed for {machine}:{remote_path}: {res['stderr'].strip() or res['stdout'].strip()}",
+            f"Remote binary stat failed for {machine}:{remote_path}: {size_res['stderr'].strip() or size_res['stdout'].strip()}",
             code="remote_read_failed",
             status_code=502,
         )
     try:
-        return base64.b64decode(res["stdout"].strip())
-    except Exception as exc:
-        raise HerdrError(f"Invalid base64 payload from {machine}:{remote_path}: {exc}", code="remote_decode_failed") from exc
+        total_size = int((size_res["stdout"] or "0").strip())
+    except ValueError as exc:
+        raise HerdrError(
+            f"Invalid remote file size for {machine}:{remote_path}: {size_res['stdout']!r}",
+            code="remote_read_failed",
+            status_code=502,
+        ) from exc
+
+    if total_size == 0:
+        return b""
+
+    py_slice = (
+        "import base64, sys\n"
+        "p, off, ln = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n"
+        "with open(p, 'rb') as fh:\n"
+        "    fh.seek(off)\n"
+        "    data = fh.read(ln)\n"
+        "sys.stdout.write(base64.b64encode(data).decode('ascii'))\n"
+    )
+    out = bytearray()
+    for offset in range(0, total_size, eff_chunk):
+        length = min(eff_chunk, total_size - offset)
+        res = exec_remote(
+            machine,
+            ["python3", "-c", py_slice, str(remote_path), str(offset), str(length)],
+            timeout=timeout,
+        )
+        if not res["ok"]:
+            raise HerdrError(
+                f"Remote binary read failed for {machine}:{remote_path} at offset {offset}: "
+                f"{res['stderr'].strip() or res['stdout'].strip()}",
+                code="remote_read_failed",
+                status_code=502,
+            )
+        try:
+            out.extend(base64.b64decode(res["stdout"].strip()))
+        except Exception as exc:
+            raise HerdrError(
+                f"Invalid base64 payload from {machine}:{remote_path} at offset {offset}: {exc}",
+                code="remote_decode_failed",
+            ) from exc
+    return bytes(out)
 
 
 def remote_path_exists(machine: str, remote_path: str, *, timeout: float = 10.0) -> bool:

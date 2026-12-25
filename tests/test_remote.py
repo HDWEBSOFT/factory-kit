@@ -413,3 +413,66 @@ def test_remote_verify_raises_when_offline(tmp_path: Path, monkeypatch: pytest.M
     )
     with pytest.raises(RemoteExecutionError, match="offline"):
         run_remote_verify(repo, init_out["id"], wt, "worker-box", no_queue=True)
+
+
+def test_chunked_write_and_read_remote_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from factory_kit.adapters.herdr import read_remote_bytes, write_remote_bytes
+
+    payload = bytes(range(256)) * 1000  # 256 KiB binary payload
+    target = tmp_path / "out" / "big.bundle"
+    chunk_calls: list[int] = []
+
+    def fake_exec_remote(machine: str, cmd: list[str] | str, *, stdin_text: str | None = None, **kw: Any) -> dict[str, Any]:
+        if stdin_text is not None:
+            chunk_calls.append(len(stdin_text))
+        assert isinstance(cmd, list)
+        proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False)
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+    monkeypatch.setattr("factory_kit.adapters.herdr.exec_remote", fake_exec_remote)
+
+    write_remote_bytes("hd-ai", str(target), payload, chunk_size=64 * 1024)
+    assert target.exists()
+    assert target.read_bytes() == payload
+    assert len(chunk_calls) == 4
+    # No single base64 chunk exceeds 90 KB (well under hc's 8 MB RPC limit)
+    assert all(sz < 95_000 for sz in chunk_calls)
+
+    read_back = read_remote_bytes("hd-ai", str(target), chunk_size=64 * 1024)
+    assert read_back == payload
+
+
+def test_create_git_bundle_with_remote_tips_handles_stale_remote_dev(tmp_path: Path) -> None:
+    repo, wt, c1_sha, _c2_unused = _init_git_repo_with_feature_commit(tmp_path)
+    # Clone remote when remote only knows C1 (old dev)
+    remote_clone = tmp_path / "stale-remote"
+    _git(tmp_path, "clone", "-q", "--branch", "dev", "--single-branch", str(repo), str(remote_clone))
+
+    # Advance local dev to C2 (remote does NOT have C2!)
+    (repo / "dev_only.txt").write_text("newer dev\n", encoding="utf-8")
+    _git(repo, "add", "dev_only.txt")
+    _git(repo, "commit", "-q", "-m", "feat: advance dev to C2")
+    c2_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Create a new feature worktree off C2 with C3
+    wt2 = repo / ".worktrees" / "002-new"
+    _git(repo, "worktree", "add", "-q", "-b", "factory/002-new", str(wt2), "dev")
+    (wt2 / "feat3.txt").write_text("feature 3\n", encoding="utf-8")
+    _git(wt2, "add", "feat3.txt")
+    _git(wt2, "commit", "-q", "-m", "feat: add C3")
+    c3_sha = _git(wt2, "rev-parse", "HEAD")
+
+    # Build delta bundle excluding only what stale remote has (C1)
+    bundle = create_git_bundle(wt2, "dev", exclude_commits=[c1_sha])
+    assert bundle["incremental"] is True
+    assert bundle["already_present"] is False
+    assert bundle["base_sha"] == c2_sha
+    assert bundle["head_sha"] == c3_sha
+
+    # Fetch into stale remote WITHOUT remote ever running `git fetch origin`
+    bpath = tmp_path / "delta.bundle"
+    bpath.write_bytes(bundle["bytes"])
+    _git(remote_clone, "fetch", "-q", str(bpath), "HEAD")
+    assert _git(remote_clone, "rev-parse", "FETCH_HEAD") == c3_sha
+    # Both C2 (base_sha) and C3 (head_sha) are now in remote's object store!
+    assert _git(remote_clone, "diff", "--name-only", f"{c2_sha}...{c3_sha}") == "feat3.txt"
