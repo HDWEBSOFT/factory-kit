@@ -153,10 +153,50 @@ base_branch = "origin/dev"
 | `factory-kit open` | Open the dashboard in your default browser |
 | `factory-kit doctor` | Inspect toolchains, DB, projects, daemon, Herdr bridge/mod, and verify queue |
 | `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
-| `factory-kit verify <job_id> --worktree <path>` | Run stack-aware verification through the cross-repo Global Verify Queue |
+| `factory-kit verify <job_id> --worktree <path> [--full\|--affected] [--local\|--machine <id>]` | Run stack-aware verification (`full` or diff-`affected`, local or remote `hc` machine) |
+| `factory-kit verify-suite [--local\|--machine <id>] [--ref <ref>] [--components <list>]` | Explicitly run the full test suite on `HEAD`, a git ref, or a worktree (writes `factory/suite-runs/`) |
 | `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod\|snippet>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
 | `factory-kit tracker <status\|mode\|discover\|inspect\|pull\|sync\|link\|link-adr>` | Pull tickets (`from-ticket`), toggle `auto`/`manual`, and sync ADRs & specs (ClickUp, Monday) |
 | `factory-kit search "<query>" [--project <slug>]` | Full-text search across all persisted job artifacts via SQLite FTS5 (also `Cmd+K` in Dashboard) |
+
+## Scoped Verification (`affected` vs `full`) & `verify-suite`
+
+Large repositories can keep per-task verification fast by opting into `"scope": "affected"` in `factory/config.json`, while running full regression suites explicitly on demand (locally or on a remote `hc` machine):
+
+- **`python-ts`**: runs full `ruff check` / `ruff format --check` and `npm run lint` / `type-check`, then selects affected `pytest` files via static Python AST reverse-import graph + word-boundary stem/migration matching and runs `npx vitest related --run --passWithNoTests` for `frontend`.
+- **`dotnet`**: always runs `dotnet build <solution> --no-restore`, then filters `dotnet test --no-build --filter` to C# test classes referencing changed types, fixtures, or stems.
+- **`node-ts`** *(Vitest monorepos)*: runs only workspaces whose `watch_globs` match the diff, using fast static 2-hop ESM/TS reverse-import graph + stem matching (`npx vitest run <targets>`), while preserving workspace `env` and `pre_checks`.
+- **Repo-local verifier (`factory/cli.py`)**: forwards `--full`, `--affected`, and `--standalone-out` seamlessly.
+
+Enable opt-in per-task affected mode in `factory/config.json`:
+
+```json
+"verify": {
+  "kind": "python-ts",
+  "scope": "affected",
+  "components": ["backend", "frontend"],
+  "pytest_workers": "3",
+  "vitest_workers": "50%"
+}
+```
+
+Usage:
+
+```bash
+# Per-task verify (uses verify.scope from factory/config.json; offloads to remote.verify_machine if set)
+factory-kit verify <job-id> --worktree .worktrees/<job-id>
+
+# Override scope for a single job
+factory-kit verify <job-id> --worktree .worktrees/<job-id> --full
+factory-kit verify <job-id> --worktree .worktrees/<job-id> --affected --local
+
+# Standalone full regression suite (writes factory/suite-runs/<timestamp>-<sha>/ and latest.md)
+factory-kit verify-suite                                    # full suite on HEAD (remote if configured, else local)
+factory-kit verify-suite --local                            # force local full suite
+factory-kit verify-suite --machine <id>                     # run full suite on a remote hc machine
+factory-kit verify-suite --ref origin/dev --no-baseline     # verify base branch health
+factory-kit verify-suite --components backend               # run full suite for one component only
+```
 
 ## Ticket Tracker Sync (ClickUp & Monday.com)
 
@@ -250,4 +290,5 @@ npm --prefix web run build
 ## Architecture
 
 - [Always-On Daemon, Herdr Bridge, Global Verify Queue, and Companion Mod](docs/architecture-daemon-herdr-bridge.md)
+- [Multi-Runtime Role Routing & Remote Execution via Herdr (`hc`)](docs/architecture-multi-runtime-remote.md)
 - [Agent Guide & Tracker Adapter Conventions](AGENTS.md)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import fnmatch
 import json
 import os
 import re
@@ -20,7 +21,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from factory_kit.config import load_repo_policy, utc_now_iso
+from factory_kit.affected import (
+    discover_affected_dotnet_tests,
+    discover_affected_js_tests,
+    discover_affected_pytest_targets,
+    discover_affected_vitest_targets,
+)
+from factory_kit.config import load_repo_policy, resolve_project_slug, utc_now_iso
 from factory_kit.ingest import RepoBoardStore, atomic_write_text
 
 
@@ -165,6 +172,7 @@ def run_cmd(
     timeout: int = 900,
     log_file: Path | None = None,
     shell: bool = False,
+    env: dict[str, str] | None = None,
 ) -> CmdResult:
     if log_file is not None:
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -173,6 +181,9 @@ def run_cmd(
         fh_ctx = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
 
     cmd_label = cmd if isinstance(cmd, str) else " ".join(cmd)
+    proc_env: dict[str, str] | None = None
+    if env:
+        proc_env = {**os.environ, **{str(k): str(v) for k, v in env.items()}}
     with fh_ctx as fh:
         fh.seek(0, os.SEEK_END)
         if log_file is not None:
@@ -187,6 +198,7 @@ def run_cmd(
             stderr=subprocess.STDOUT,
             text=True,
             shell=shell,
+            env=proc_env,
             start_new_session=True,
         )
         with _PROC_LOCK:
@@ -487,11 +499,12 @@ def _render_dotnet_verify_md(
     errors: list[str],
     verify_log: Path,
     in_progress_note: str | None = None,
+    scope: str = "full",
 ) -> str:
     lines = [
         f"VERDICT: {verdict}",
         "",
-        f"Commit `{head_sha}` against `{base}` ({elapsed}s). Live log: `{verify_log}`.",
+        f"Commit `{head_sha}` against `{base}` ({elapsed}s) | Scope: `{scope}`. Live log: `{verify_log}`.",
     ]
     if in_progress_note:
         lines.extend(["", in_progress_note])
@@ -508,6 +521,22 @@ def _render_dotnet_verify_md(
         if build_res.get("output"):
             lines.append("```\n" + build_res["output"] + "\n```")
     for test_res in test_results:
+        aff = test_res.get("affected")
+        if test_res.get("scope") == "affected" and isinstance(aff, dict):
+            cls_list = aff.get("selected_classes") or []
+            tot_files = int(aff.get("total_test_files") or 0)
+            sel_files = int(aff.get("selected_test_files") or 0)
+            rsn = aff.get("reasons") or {}
+            cap_note = " (capped)" if aff.get("capped") else ""
+            lines.append(
+                f"- Scope: `affected` ({sel_files}/{tot_files} test files, {len(cls_list)} class(es){cap_note}; "
+                f"direct={rsn.get('direct', 0)}, refs={rsn.get('symbol_ref', 0)}, "
+                f"stem={rsn.get('stem_match', 0)}, always={rsn.get('always_include', 0)})"
+            )
+            if cls_list:
+                preview = ", ".join(f"`{c}`" for c in cls_list[:12])
+                extra = f" (+{len(cls_list) - 12} more)" if len(cls_list) > 12 else ""
+                lines.append(f"- Selected classes: {preview}{extra}")
         t_suf = " [TIMEOUT]" if test_res.get("timed_out") else ""
         detail = (
             f" (known: {len(known_matched)}, baseline-unlisted: {len(pre_existing_unlisted)}, regressions: {len(regressions)})"
@@ -565,16 +594,31 @@ def run_dotnet_verify(
     project_slug: str | None = None,
     standalone_out: Path | None = None,
     allow_uncapped_workers: bool = False,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
 
-    store = RepoBoardStore(root, project_slug=project_slug or root.name)
+    store = RepoBoardStore(root, project_slug=project_slug or resolve_project_slug(root))
     if standalone_out is None:
         store.get_job(job_id)
     policy = load_repo_policy(store.root, stack_hint="dotnet")
     verify_cfg = policy.get("verify") or {}
     base = base_override or policy["base_branch"]
     solution = str(verify_cfg.get("solution") or f"{root.name}.sln")
+    eff_scope = (
+        "affected"
+        if str(scope or verify_cfg.get("scope") or "full").strip().lower() == "affected"
+        else "full"
+    )
+    affected_max_classes = int(verify_cfg.get("affected_max_classes") or 80)
+    raw_always = verify_cfg.get("affected_always_include")
+    dotnet_always_include: list[str] = []
+    if isinstance(raw_always, list):
+        dotnet_always_include = [str(x).strip() for x in raw_always if str(x).strip()]
+    elif isinstance(raw_always, dict):
+        items = raw_always.get("dotnet") or raw_always.get("backend") or []
+        if isinstance(items, list):
+            dotnet_always_include = [str(x).strip() for x in items if str(x).strip()]
 
     test_projects_cfg = verify_cfg.get("test_projects")
     if isinstance(test_projects_cfg, list) and [str(p).strip() for p in test_projects_cfg if str(p).strip()]:
@@ -598,7 +642,16 @@ def run_dotnet_verify(
 
     started = time.monotonic()
     head_sha = git_output(wt, ["rev-parse", "HEAD"])
-    changed = git_diff_files(wt, f"{base}...HEAD")
+    base_sha = ""
+    try:
+        base_sha = git_output(wt, ["rev-parse", base])
+    except subprocess.CalledProcessError:
+        base_sha = ""
+    effective_no_baseline = bool(no_baseline or (base_sha and base_sha == head_sha))
+    try:
+        changed = git_diff_files(wt, f"{base}...HEAD")
+    except subprocess.CalledProcessError:
+        changed = []
     docs_only = len(changed) > 0 and all(f.endswith(".md") or f.startswith("docs/") for f in changed)
 
     job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
@@ -716,14 +769,44 @@ def run_dotnet_verify(
 
                 for idx, test_proj in enumerate(test_projects):
                     trx_path = tmp_dir / f"results-{idx}.trx"
+                    aff_dotnet: dict[str, Any] | None = None
+                    filter_expr = ""
+                    if eff_scope == "affected":
+                        aff_dotnet = discover_affected_dotnet_tests(
+                            wt,
+                            test_proj,
+                            changed,
+                            always_include=dotnet_always_include,
+                            max_classes=affected_max_classes,
+                        )
+                        filter_expr = str(aff_dotnet.get("filter_expr") or "")
+                        if not filter_expr:
+                            test_results.append(
+                                {
+                                    "command": f"dotnet test {test_proj} --no-build (skipped: 0 affected test classes)",
+                                    "scope": "affected",
+                                    "affected": aff_dotnet,
+                                    "exit_code": 0,
+                                    "timed_out": False,
+                                    "passed": 0,
+                                    "failed": 0,
+                                    "skipped": 0,
+                                    "failed_ids": [],
+                                    "collection_or_runtime_error": False,
+                                    "raw_tail": "",
+                                }
+                            )
+                            continue
+
                     test_cmd = [
                         "dotnet",
                         "test",
                         test_proj,
                         "--no-build",
-                        "--logger",
-                        f"trx;LogFileName={trx_path}",
                     ]
+                    if filter_expr:
+                        test_cmd.extend(["--filter", filter_expr])
+                    test_cmd.extend(["--logger", f"trx;LogFileName={trx_path}"])
                     t_proc = run_cmd(test_cmd, wt, timeout=timeout, log_file=verify_log)
                     parsed = parse_trx_results(trx_path, t_proc.returncode)
                     if t_proc.timed_out:
@@ -732,9 +815,16 @@ def run_dotnet_verify(
                     elif parsed["collection_or_runtime_error"]:
                         errors.append(f"dotnet test ({test_proj}) exited {t_proc.returncode} with no parsed failed tests")
 
+                    cmd_label = (
+                        f"dotnet test {test_proj} --no-build --filter <{len(aff_dotnet['selected_classes'])} affected classes>"
+                        if (aff_dotnet and filter_expr)
+                        else f"dotnet test {test_proj} --no-build"
+                    )
                     test_results.append(
                         {
-                            "command": f"dotnet test {test_proj} --no-build",
+                            "command": cmd_label,
+                            "scope": eff_scope,
+                            "affected": aff_dotnet,
                             "exit_code": t_proc.returncode,
                             "timed_out": t_proc.timed_out,
                             "raw_tail": t_proc.stdout.strip()[-2000:]
@@ -753,7 +843,7 @@ def run_dotnet_verify(
                             unlisted_by_project.setdefault(test_proj, []).append(fid)
 
                 if unlisted_by_project:
-                    if no_baseline:
+                    if effective_no_baseline:
                         for fids in unlisted_by_project.values():
                             regressions.extend(fids)
                     else:
@@ -865,11 +955,24 @@ def run_dotnet_verify(
             known_matched,
             errors,
             verify_log,
+            scope=eff_scope,
         ),
     )
 
-    summary = {
+    dotnet_affected_summary: dict[str, Any] = {}
+    for tr in test_results:
+        if tr.get("scope") == "affected" and isinstance(tr.get("affected"), dict):
+            aff = tr["affected"]
+            dotnet_affected_summary[tr["command"]] = {
+                "selected_test_files": int(aff.get("selected_test_files") or 0),
+                "total_test_files": int(aff.get("total_test_files") or 0),
+                "selected_classes": len(aff.get("selected_classes") or []),
+                "reasons": aff.get("reasons") or {},
+            }
+
+    summary: dict[str, Any] = {
         "status": status,
+        "scope": eff_scope,
         "head_sha": head_sha,
         "regressions": regressions,
         "known_failures": len(known_matched),
@@ -877,6 +980,8 @@ def run_dotnet_verify(
         "errors": errors,
         "duration_seconds": elapsed,
     }
+    if dotnet_affected_summary:
+        summary["affected"] = dotnet_affected_summary
     if standalone_out is not None:
         atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
     else:
@@ -1025,12 +1130,31 @@ def _detect_py_ts_components(changed_files: list[str], configured: list[str] | N
     return [c for c in order if c in touched]
 
 
-def _build_pytest_cmd(junit_out: Path, pytest_workers: str | None = None) -> list[str]:
+def _build_pytest_cmd(
+    junit_out: Path,
+    pytest_workers: str | None = None,
+    targets: list[str] | None = None,
+) -> list[str]:
     cmd = ["uv", "run", "pytest"]
-    if pytest_workers is not None:
-        cmd.extend(["-n", str(pytest_workers)])
+    eff_workers = "0" if (targets is not None and len(targets) == 1) else pytest_workers
+    if eff_workers is not None:
+        cmd.extend(["-n", str(eff_workers)])
     cmd.extend(["--tb=no", "-q", "-r", "fE", f"--junitxml={junit_out}"])
+    if targets:
+        cmd.extend(targets)
     return cmd
+
+
+def _format_pytest_cmd_label(
+    pytest_cmd: list[str],
+    targets: list[str] | None = None,
+) -> str:
+    base_parts = [a for a in pytest_cmd if not a.startswith("--junitxml=") and (not targets or a not in targets)]
+    if not targets:
+        return " ".join(base_parts)
+    if len(targets) <= 3:
+        return " ".join([*base_parts, *targets])
+    return f"{' '.join(base_parts)} <{len(targets)} affected test files>"
 
 
 def _build_vitest_cmd(
@@ -1047,6 +1171,32 @@ def _build_vitest_cmd(
     return cmd
 
 
+def _build_vitest_related_cmd(
+    json_out: Path,
+    related_inputs: list[str],
+    vitest_workers: str | None = "50%",
+) -> list[str]:
+    cmd = ["npx", "vitest", "related", *related_inputs, "--run", "--passWithNoTests"]
+    if vitest_workers is not None and str(vitest_workers).strip():
+        cmd.extend(["--maxWorkers", str(vitest_workers).strip()])
+    cmd.extend(["--reporter=dot", "--reporter=json", f"--outputFile.json={json_out}"])
+    return cmd
+
+
+def _format_vitest_related_label(
+    test_cmd: list[str],
+    related_inputs: list[str],
+) -> str:
+    opts = [
+        a
+        for a in test_cmd
+        if not a.startswith("--outputFile") and a not in related_inputs and a not in ("npx", "vitest", "related")
+    ]
+    if len(related_inputs) <= 3:
+        return " ".join(["npx", "vitest", "related", *related_inputs, *opts])
+    return f"npx vitest related <{len(related_inputs)} changed files> {' '.join(opts)}".strip()
+
+
 def _run_py_ts_component_suite(
     component: str,
     comp_dir: Path,
@@ -1056,9 +1206,14 @@ def _run_py_ts_component_suite(
     timeout: int = 900,
     pre_check_timeout: int | None = None,
     log_file: Path | None = None,
+    scope: str = "full",
+    changed_rel_files: list[str] | None = None,
+    always_include: list[str] | None = None,
+    affected_max_depth: int = 2,
 ) -> dict[str, Any]:
     pre_checks: list[dict[str, Any]] = []
     pre_timeout = min(int(pre_check_timeout or 360), timeout)
+    eff_scope = "affected" if str(scope or "full").strip().lower() == "affected" else "full"
 
     if component == "frontend":
         for label, cmd in (
@@ -1076,7 +1231,36 @@ def _run_py_ts_component_suite(
                 }
             )
         json_out = tmp_dir / "frontend-vitest.json"
-        test_cmd = _build_vitest_cmd(json_out, vitest_workers=vitest_workers)
+        affected_info: dict[str, Any] | None = None
+        if eff_scope == "affected":
+            affected_info = discover_affected_vitest_targets(
+                comp_dir,
+                changed_rel_files or [],
+                always_include=always_include,
+            )
+            rel_inputs = list(affected_info.get("related_inputs") or [])
+            if not rel_inputs:
+                return {
+                    "component": component,
+                    "scope": "affected",
+                    "affected": affected_info,
+                    "pre_checks": pre_checks,
+                    "test_command": "npx vitest related (skipped: 0 related source/test files in diff)",
+                    "test_exit_code": 0,
+                    "timed_out": False,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "failed_ids": [],
+                    "collection_or_runtime_error": False,
+                    "raw_tail": "",
+                }
+            test_cmd = _build_vitest_related_cmd(json_out, rel_inputs, vitest_workers=vitest_workers)
+            cmd_label = _format_vitest_related_label(test_cmd, rel_inputs)
+        else:
+            test_cmd = _build_vitest_cmd(json_out, vitest_workers=vitest_workers)
+            cmd_label = " ".join(a for a in test_cmd if not a.startswith("--outputFile"))
+
         proc = run_cmd(test_cmd, comp_dir, timeout=timeout, log_file=log_file)
         if json_out.exists() and not proc.timed_out:
             parsed = parse_vitest_json(json_out, comp_dir)
@@ -1090,8 +1274,10 @@ def _run_py_ts_component_suite(
             }
         return {
             "component": component,
+            "scope": eff_scope,
+            "affected": affected_info,
             "pre_checks": pre_checks,
-            "test_command": " ".join(a for a in test_cmd if not a.startswith("--outputFile")),
+            "test_command": cmd_label,
             "test_exit_code": proc.returncode,
             "timed_out": proc.timed_out,
             **parsed,
@@ -1113,16 +1299,45 @@ def _run_py_ts_component_suite(
             }
         )
 
+    affected_info = None
+    py_targets: list[str] | None = None
+    if eff_scope == "affected":
+        affected_info = discover_affected_pytest_targets(
+            comp_dir,
+            changed_rel_files or [],
+            always_include=always_include,
+            max_depth=affected_max_depth,
+        )
+        py_targets = list(affected_info.get("targets") or [])
+        if not py_targets:
+            return {
+                "component": component,
+                "scope": "affected",
+                "affected": affected_info,
+                "pre_checks": pre_checks,
+                "test_command": "uv run pytest (skipped: 0 affected test files matched)",
+                "test_exit_code": 0,
+                "timed_out": False,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "failed_ids": [],
+                "collection_or_runtime_error": False,
+                "raw_tail": "",
+            }
+
     junit_out = tmp_dir / f"{component}-junit.xml"
-    pytest_cmd = _build_pytest_cmd(junit_out, pytest_workers=pytest_workers)
+    pytest_cmd = _build_pytest_cmd(junit_out, pytest_workers=pytest_workers, targets=py_targets)
     proc = run_cmd(pytest_cmd, comp_dir, timeout=timeout, log_file=log_file)
     parsed = parse_pytest_results(proc.stdout, proc.stderr, junit_out, proc.returncode)
     if proc.timed_out:
         parsed["collection_or_runtime_error"] = True
     return {
         "component": component,
+        "scope": eff_scope,
+        "affected": affected_info,
         "pre_checks": pre_checks,
-        "test_command": " ".join(pytest_cmd[:-1]),
+        "test_command": _format_pytest_cmd_label(pytest_cmd, targets=py_targets),
         "test_exit_code": proc.returncode,
         "timed_out": proc.timed_out,
         **parsed,
@@ -1206,11 +1421,12 @@ def _render_python_ts_verify_md(
     pre_check_failures: list[str],
     verify_log: Path,
     in_progress_note: str | None = None,
+    scope: str = "full",
 ) -> str:
     lines = [
         f"VERDICT: {verdict}",
         "",
-        f"Commit `{head_sha}` against `{base}` ({elapsed}s). Live log: `{verify_log}`.",
+        f"Commit `{head_sha}` against `{base}` ({elapsed}s) | Scope: `{scope}`. Live log: `{verify_log}`.",
     ]
     if in_progress_note:
         lines.extend(["", in_progress_note])
@@ -1218,6 +1434,32 @@ def _render_python_ts_verify_md(
         lines.extend(["", "## Components"])
     for r in results:
         lines.append(f"### {r['component']}")
+        comp_scope = r.get("scope") or scope
+        aff = r.get("affected")
+        if comp_scope == "affected" and isinstance(aff, dict):
+            if aff.get("mode") == "vitest-related":
+                rel_in = aff.get("related_inputs") or []
+                lines.append(f"- Scope: `affected` (`vitest related` on {len(rel_in)} changed file(s))")
+                if rel_in:
+                    preview = ", ".join(f"`{p}`" for p in rel_in[:10])
+                    extra = f" (+{len(rel_in) - 10} more)" if len(rel_in) > 10 else ""
+                    lines.append(f"- Related inputs: {preview}{extra}")
+            else:
+                sel = int(aff.get("selected_count") or 0)
+                tot = int(aff.get("total_test_files") or 0)
+                rsn = aff.get("reasons") or {}
+                lines.append(
+                    f"- Scope: `affected` ({sel}/{tot} test files; "
+                    f"direct={rsn.get('direct', 0)}, imports={rsn.get('import_graph', 0)}, "
+                    f"stem={rsn.get('stem_match', 0)}, always={rsn.get('always_include', 0)})"
+                )
+                targets = aff.get("targets") or []
+                if targets:
+                    preview = ", ".join(f"`{t}`" for t in targets[:12])
+                    extra = f" (+{len(targets) - 12} more)" if len(targets) > 12 else ""
+                    lines.append(f"- Selected tests: {preview}{extra}")
+        else:
+            lines.append(f"- Scope: `{comp_scope}`")
         for pc in r["pre_checks"]:
             if pc.get("timed_out"):
                 st = "FAIL (TIMEOUT)"
@@ -1260,6 +1502,32 @@ def _render_python_ts_verify_md(
     return "\n".join(lines) + "\n"
 
 
+def _resolve_component_always_include(verify_cfg: dict[str, Any], comp: str) -> list[str]:
+    raw = verify_cfg.get("affected_always_include")
+    if isinstance(raw, dict):
+        items = raw.get(comp)
+        if isinstance(items, list):
+            return [str(x).strip() for x in items if str(x).strip()]
+        return []
+    if isinstance(raw, list) and comp != "frontend":
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
+def _resolve_component_scope(
+    verify_cfg: dict[str, Any],
+    comp: str,
+    scope_override: str | None,
+) -> str:
+    if scope_override:
+        return "affected" if scope_override.strip().lower() == "affected" else "full"
+    comp_specific = verify_cfg.get(f"{comp}_scope")
+    if isinstance(comp_specific, str) and comp_specific.strip():
+        return "affected" if comp_specific.strip().lower() == "affected" else "full"
+    raw = str(verify_cfg.get("scope") or "full").strip().lower()
+    return "affected" if raw == "affected" else "full"
+
+
 def run_python_ts_verify(
     root: Path,
     job_id: str,
@@ -1273,10 +1541,11 @@ def run_python_ts_verify(
     project_slug: str | None = None,
     standalone_out: Path | None = None,
     allow_uncapped_workers: bool = False,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
 
-    store = RepoBoardStore(root, project_slug=project_slug or root.name)
+    store = RepoBoardStore(root, project_slug=project_slug or resolve_project_slug(root))
     if standalone_out is None:
         store.get_job(job_id)
     policy = load_repo_policy(store.root, stack_hint="python-ts")
@@ -1301,16 +1570,42 @@ def run_python_ts_verify(
         )
     sequential_components = bool(verify_cfg.get("sequential_components", True))
     eff_pre_check_timeout = int(verify_cfg["pre_check_timeout"]) if verify_cfg.get("pre_check_timeout") else None
+    affected_max_depth = int(verify_cfg.get("affected_max_depth") or 2)
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
 
     started = time.monotonic()
     head_sha = git_output(wt, ["rev-parse", "HEAD"])
+    base_sha = ""
+    try:
+        base_sha = git_output(wt, ["rev-parse", base])
+    except subprocess.CalledProcessError:
+        base_sha = ""
+    effective_no_baseline = bool(no_baseline or (base_sha and base_sha == head_sha))
+
+    changed: list[str] = []
+    try:
+        changed = git_diff_files(wt, f"{base}...HEAD")
+    except subprocess.CalledProcessError:
+        changed = []
+
     if components_override:
         components = [c.strip() for c in components_override if c.strip()]
     else:
-        changed = git_diff_files(wt, f"{base}...HEAD")
         components = _detect_py_ts_components(changed, configured=configured_components)
+
+    comp_scopes = {c: _resolve_component_scope(verify_cfg, c, scope) for c in components}
+    unique_scopes = sorted(set(comp_scopes.values()))
+    if len(unique_scopes) == 1:
+        overall_scope = unique_scopes[0]
+    elif unique_scopes:
+        overall_scope = "mixed"
+    else:
+        overall_scope = (
+            "affected"
+            if (scope or str(verify_cfg.get("scope") or "full")).strip().lower() == "affected"
+            else "full"
+        )
 
     job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -1321,10 +1616,11 @@ def run_python_ts_verify(
         elapsed = int(time.monotonic() - started)
         atomic_write_text(
             verify_path,
-            f"VERDICT: PASS\n\nVerified commit `{head_sha}` in {elapsed}s.\n\nNo testable component directories touched (docs/config only).\n",
+            f"VERDICT: PASS\n\nVerified commit `{head_sha}` in {elapsed}s | Scope: `{overall_scope}`.\n\nNo testable component directories touched (docs/config only).\n",
         )
         summary = {
             "status": "PASS",
+            "scope": overall_scope,
             "head_sha": head_sha,
             "regressions": [],
             "known_failures": 0,
@@ -1352,15 +1648,18 @@ def run_python_ts_verify(
         live_logs_desc = ", ".join(f"{c}: `{comp_logs[c].name}`" for c in runnable)
         initial_note = (
             f"Started at {utc_now_iso()} (pid {os.getpid()}). "
-            f"Running in parallel: {', '.join(runnable)} (live logs: {live_logs_desc})."
+            f"Running in parallel (scope={overall_scope}): {', '.join(runnable)} (live logs: {live_logs_desc})."
         )
     elif len(runnable) > 1:
         initial_note = (
             f"Started at {utc_now_iso()} (pid {os.getpid()}). "
-            f"Running sequentially: {', '.join(runnable)}."
+            f"Running sequentially (scope={overall_scope}): {', '.join(runnable)}."
         )
     else:
-        initial_note = f"Started at {utc_now_iso()} (pid {os.getpid()}). Running: {', '.join(runnable or components)}."
+        initial_note = (
+            f"Started at {utc_now_iso()} (pid {os.getpid()}). "
+            f"Running (scope={overall_scope}): {', '.join(runnable or components)}."
+        )
 
     clamp_notes: list[str] = []
     if pytest_clamped:
@@ -1373,7 +1672,7 @@ def run_python_ts_verify(
         )
     atomic_write_text(
         verify_log,
-        f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} components={','.join(components)}\n"
+        f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} scope={overall_scope} components={','.join(components)}\n"
         + "".join(clamp_notes),
     )
     atomic_write_text(
@@ -1390,6 +1689,7 @@ def run_python_ts_verify(
             pre_check_failures=[],
             verify_log=verify_log,
             in_progress_note=initial_note,
+            scope=overall_scope,
         ),
     )
 
@@ -1431,7 +1731,7 @@ def run_python_ts_verify(
                     remaining.remove(comp)
 
                 if comp_new:
-                    if no_baseline:
+                    if effective_no_baseline:
                         res["regressions"] = comp_new
                         all_regressions.extend(f"{comp}: {r}" for r in comp_new)
                     else:
@@ -1467,11 +1767,16 @@ def run_python_ts_verify(
                         pre_check_failures=pre_check_failures,
                         verify_log=verify_log,
                         in_progress_note=note,
+                        scope=overall_scope,
                     ),
                 )
 
         if "frontend" in runnable:
             _prepare_frontend_node_modules(store.root / "frontend", wt / "frontend", log_file=verify_log)
+
+        def _comp_changed_files(comp_name: str) -> list[str]:
+            prefix = f"{comp_name}/"
+            return [f[len(prefix) :] for f in changed if f.startswith(prefix)]
 
         if not run_parallel:
             for comp in runnable:
@@ -1484,13 +1789,17 @@ def run_python_ts_verify(
                     timeout=timeout,
                     pre_check_timeout=eff_pre_check_timeout,
                     log_file=comp_logs[comp],
+                    scope=comp_scopes.get(comp, overall_scope),
+                    changed_rel_files=_comp_changed_files(comp),
+                    always_include=_resolve_component_always_include(verify_cfg, comp),
+                    affected_max_depth=affected_max_depth,
                 )
                 record_component_result(comp, res)
         else:
             for comp in runnable:
                 atomic_write_text(
                     comp_logs[comp],
-                    f"verify ({comp}) started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha}\n",
+                    f"verify ({comp}) started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} scope={comp_scopes.get(comp, overall_scope)}\n",
                 )
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(runnable)) as executor:
                 future_to_comp = {
@@ -1504,6 +1813,10 @@ def run_python_ts_verify(
                         timeout=timeout,
                         pre_check_timeout=eff_pre_check_timeout,
                         log_file=comp_logs[comp],
+                        scope=comp_scopes.get(comp, overall_scope),
+                        changed_rel_files=_comp_changed_files(comp),
+                        always_include=_resolve_component_always_include(verify_cfg, comp),
+                        affected_max_depth=affected_max_depth,
                     ): comp
                     for comp in runnable
                 }
@@ -1575,11 +1888,31 @@ def run_python_ts_verify(
             all_known=all_known,
             pre_check_failures=pre_check_failures,
             verify_log=verify_log,
+            scope=overall_scope,
         ),
     )
 
-    summary = {
+    affected_summary: dict[str, Any] = {}
+    for r in results:
+        if r.get("scope") == "affected" and isinstance(r.get("affected"), dict):
+            aff = r["affected"]
+            if aff.get("mode") == "vitest-related":
+                affected_summary[r["component"]] = {
+                    "mode": "vitest-related",
+                    "selected_count": int(aff.get("selected_count") or 0),
+                    "related_inputs": list(aff.get("related_inputs") or []),
+                }
+            else:
+                affected_summary[r["component"]] = {
+                    "mode": "affected",
+                    "selected_count": int(aff.get("selected_count") or 0),
+                    "total_test_files": int(aff.get("total_test_files") or 0),
+                    "reasons": aff.get("reasons") or {},
+                }
+
+    summary: dict[str, Any] = {
         "status": status,
+        "scope": overall_scope,
         "head_sha": head_sha,
         "regressions": all_regressions,
         "known_failures": len(all_known),
@@ -1587,6 +1920,526 @@ def run_python_ts_verify(
         "pre_check_failures": pre_check_failures,
         "duration_seconds": elapsed,
     }
+    if affected_summary:
+        summary["affected"] = affected_summary
+    if standalone_out is not None:
+        atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+    else:
+        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+        store.emit_event(job_id, "verify.completed", summary)
+        sync_repo_to_db(store.root)
+    return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
+
+
+# ---------------------------------------------------------------------------
+# Node / TypeScript Vitest workspace verifier (`kind: "node-ts"`)
+# ---------------------------------------------------------------------------
+
+
+def _copy_env_file_if_missing(src_dir: Path, dst_dir: Path) -> None:
+    src_env = src_dir / ".env"
+    dst_env = dst_dir / ".env"
+    if src_env.is_file() and dst_dir.is_dir() and not dst_env.exists():
+        try:
+            shutil.copy2(src_env, dst_env)
+        except OSError:
+            pass
+
+
+def _matches_any_glob(path_posix: str, globs: list[str]) -> bool:
+    for pat in globs:
+        clean = str(pat).strip()
+        if not clean:
+            continue
+        if clean.endswith("/**"):
+            prefix = clean[:-3].rstrip("/") + "/"
+            if path_posix.startswith(prefix):
+                return True
+        if fnmatch.fnmatch(path_posix, clean):
+            return True
+    return False
+
+
+def _normalize_node_ts_components(verify_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = verify_cfg.get("components")
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            name = item.strip()
+            out.append(
+                {
+                    "name": name,
+                    "dir": name,
+                    "env": {},
+                    "pre_checks": [],
+                    "exclude_globs": [],
+                    "watch_globs": [f"{name}/**"],
+                    "package_map": {},
+                    "config_file": None,
+                }
+            )
+        elif isinstance(item, dict):
+            name = str(item.get("name") or item.get("dir") or "").strip()
+            comp_dir = str(item.get("dir") or name).strip().strip("/")
+            if not name or not comp_dir:
+                continue
+            watch_globs = [str(g).strip() for g in (item.get("watch_globs") or [f"{comp_dir}/**"]) if str(g).strip()]
+            out.append(
+                {
+                    "name": name,
+                    "dir": comp_dir,
+                    "env": dict(item.get("env") or {}) if isinstance(item.get("env"), dict) else {},
+                    "pre_checks": list(item.get("pre_checks") or []),
+                    "exclude_globs": [str(g).strip() for g in (item.get("exclude_globs") or []) if str(g).strip()],
+                    "watch_globs": watch_globs,
+                    "package_map": dict(item.get("package_map") or {}) if isinstance(item.get("package_map"), dict) else {},
+                    "config_file": str(item.get("config_file") or "").strip() or None,
+                }
+            )
+    return out
+
+
+def _run_node_ts_component(
+    comp_spec: dict[str, Any],
+    root: Path,
+    wt: Path,
+    changed: list[str],
+    tmp_dir: Path,
+    *,
+    scope: str,
+    vitest_workers: str | None,
+    always_include: list[str],
+    affected_max_depth: int,
+    affected_max_indirect: int,
+    timeout: int,
+    pre_timeout: int,
+    log_file: Path | None,
+) -> dict[str, Any]:
+    comp_name = comp_spec["name"]
+    comp_rel = comp_spec["dir"]
+    comp_dir = wt / comp_rel
+    comp_env = comp_spec.get("env") or None
+    config_file = comp_spec.get("config_file")
+
+    _prepare_frontend_node_modules(root / comp_rel, comp_dir, log_file=log_file)
+    _copy_env_file_if_missing(root / comp_rel, comp_dir)
+
+    pre_checks: list[dict[str, Any]] = []
+    for idx, raw_pc in enumerate(comp_spec.get("pre_checks") or []):
+        if isinstance(raw_pc, list) and raw_pc:
+            cmd_list = [str(x) for x in raw_pc]
+            label = " ".join(cmd_list)
+            proc = run_cmd(cmd_list, comp_dir, timeout=pre_timeout, log_file=log_file, env=comp_env)
+        elif isinstance(raw_pc, str) and raw_pc.strip():
+            label = raw_pc.strip()
+            proc = run_cmd(label, comp_dir, timeout=pre_timeout, log_file=log_file, shell=True, env=comp_env)
+        else:
+            continue
+        pre_checks.append(
+            {
+                "name": f"check-{idx + 1}" if len(label) > 30 else label,
+                "command": label,
+                "exit_code": proc.returncode,
+                "timed_out": proc.timed_out,
+                "output": proc.stdout.strip()[-2000:] if (proc.returncode != 0 or proc.timed_out) else "",
+            }
+        )
+
+    eff_scope = "affected" if scope == "affected" else "full"
+    affected_info: dict[str, Any] | None = None
+    targets: list[str] | None = None
+
+    if eff_scope == "affected":
+        prefix = f"{comp_rel}/"
+        comp_changed = [f[len(prefix) :] for f in changed if f.startswith(prefix)]
+        ext_tokens: list[str] = []
+        for pkg_prefix, pkg_name in (comp_spec.get("package_map") or {}).items():
+            clean_pref = str(pkg_prefix).strip().lstrip("./")
+            if clean_pref and any(f.startswith(clean_pref) for f in changed):
+                ext_tokens.append(str(pkg_name).strip())
+
+        affected_info = discover_affected_js_tests(
+            comp_dir,
+            comp_changed,
+            external_package_tokens=ext_tokens,
+            exclude_globs=comp_spec.get("exclude_globs") or [],
+            always_include=always_include,
+            max_depth=affected_max_depth,
+            max_indirect=affected_max_indirect,
+        )
+        targets = list(affected_info.get("targets") or [])
+        if not targets:
+            return {
+                "component": comp_name,
+                "scope": "affected",
+                "affected": affected_info,
+                "pre_checks": pre_checks,
+                "test_command": "npx vitest run (skipped: 0 affected test files matched)",
+                "test_exit_code": 0,
+                "timed_out": False,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "failed_ids": [],
+                "collection_or_runtime_error": False,
+                "raw_tail": "",
+            }
+
+    json_out = tmp_dir / f"{comp_name}-vitest.json"
+    test_cmd = ["npx", "vitest", "run"]
+    if config_file:
+        test_cmd.extend(["-c", config_file])
+    if targets:
+        test_cmd.extend(targets)
+    if vitest_workers is not None and str(vitest_workers).strip():
+        test_cmd.extend(["--maxWorkers", str(vitest_workers).strip()])
+    test_cmd.extend(["--reporter=dot", "--reporter=json", f"--outputFile.json={json_out}"])
+
+    proc = run_cmd(test_cmd, comp_dir, timeout=timeout, log_file=log_file, env=comp_env)
+    if json_out.exists() and not proc.timed_out:
+        parsed = parse_vitest_json(json_out, comp_dir)
+    else:
+        parsed = {
+            "passed": 0,
+            "failed": 0,
+            "skipped": 0,
+            "failed_ids": [],
+            "collection_or_runtime_error": proc.returncode != 0 or proc.timed_out,
+        }
+
+    if targets and len(targets) > 4:
+        cfg_part = f" -c {config_file}" if config_file else ""
+        w_part = f" --maxWorkers {vitest_workers}" if vitest_workers else ""
+        cmd_label = f"npx vitest run{cfg_part} <{len(targets)} affected test files>{w_part}"
+    else:
+        cmd_label = " ".join(a for a in test_cmd if not a.startswith("--outputFile"))
+
+    return {
+        "component": comp_name,
+        "scope": eff_scope,
+        "affected": affected_info,
+        "pre_checks": pre_checks,
+        "test_command": cmd_label,
+        "test_exit_code": proc.returncode,
+        "timed_out": proc.timed_out,
+        **parsed,
+        "raw_tail": proc.stdout.strip()[-2000:] if (parsed["collection_or_runtime_error"] or proc.timed_out) else "",
+    }
+
+
+def run_node_ts_verify(
+    root: Path,
+    job_id: str,
+    worktree: Path,
+    base_override: str | None = None,
+    components_override: list[str] | None = None,
+    no_baseline: bool = False,
+    vitest_workers: str | None = None,
+    timeout: int = 900,
+    project_slug: str | None = None,
+    standalone_out: Path | None = None,
+    allow_uncapped_workers: bool = False,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """Deterministic verifier for Node/TypeScript Vitest monorepos (e.g. eChat)."""
+    from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
+
+    store = RepoBoardStore(root, project_slug=project_slug or resolve_project_slug(root))
+    if standalone_out is None:
+        store.get_job(job_id)
+    policy = load_repo_policy(store.root)
+    verify_cfg = policy.get("verify") or {}
+    base = base_override or policy["base_branch"]
+    comp_specs = _normalize_node_ts_components(verify_cfg)
+    comp_by_name = {c["name"]: c for c in comp_specs}
+
+    if allow_uncapped_workers and vitest_workers is not None:
+        eff_vitest_workers, vitest_clamped = str(vitest_workers).strip() or "50%", False
+    else:
+        eff_vitest_workers, vitest_clamped = _resolve_capped_workers(
+            vitest_workers,
+            verify_cfg.get("vitest_workers"),
+            default="50%",
+        )
+
+    eff_pre_timeout = min(int(verify_cfg.get("pre_check_timeout") or 360), timeout)
+    affected_max_depth = int(verify_cfg.get("affected_max_depth") or 2)
+    affected_max_indirect = int(verify_cfg.get("affected_max_indirect") or 80)
+    wt = worktree.expanduser().resolve()
+    kf_path = store.factory_dir / "known-failures.txt"
+
+    started = time.monotonic()
+    head_sha = git_output(wt, ["rev-parse", "HEAD"])
+    base_sha = ""
+    try:
+        base_sha = git_output(wt, ["rev-parse", base])
+    except subprocess.CalledProcessError:
+        base_sha = ""
+    effective_no_baseline = bool(no_baseline or (base_sha and base_sha == head_sha))
+
+    try:
+        changed = git_diff_files(wt, f"{base}...HEAD")
+    except subprocess.CalledProcessError:
+        changed = []
+
+    non_doc_changed = [f for f in changed if not (f.endswith(".md") or f.startswith(("docs/", "factory/")))]
+
+    if components_override:
+        selected_names = [c.strip() for c in components_override if c.strip() in comp_by_name]
+    else:
+        selected_names = [
+            c["name"]
+            for c in comp_specs
+            if any(_matches_any_glob(f, c["watch_globs"]) for f in non_doc_changed)
+        ]
+
+    comp_scopes = {name: _resolve_component_scope(verify_cfg, name, scope) for name in selected_names}
+    unique_scopes = sorted(set(comp_scopes.values()))
+    if len(unique_scopes) == 1:
+        overall_scope = unique_scopes[0]
+    elif unique_scopes:
+        overall_scope = "mixed"
+    else:
+        overall_scope = (
+            "affected"
+            if (scope or str(verify_cfg.get("scope") or "full")).strip().lower() == "affected"
+            else "full"
+        )
+
+    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    verify_path = job_dir / "verify.md"
+    verify_log = job_dir / "verify.log"
+
+    if not selected_names:
+        elapsed = int(time.monotonic() - started)
+        atomic_write_text(
+            verify_path,
+            f"VERDICT: PASS\n\nVerified commit `{head_sha}` in {elapsed}s | Scope: `{overall_scope}`.\n\nNo testable workspace components touched (docs/config only).\n",
+        )
+        summary: dict[str, Any] = {
+            "status": "PASS",
+            "scope": overall_scope,
+            "head_sha": head_sha,
+            "regressions": [],
+            "known_failures": 0,
+            "pre_existing_unlisted": [],
+            "pre_check_failures": [],
+            "duration_seconds": elapsed,
+        }
+        if standalone_out is not None:
+            atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+        else:
+            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+            store.emit_event(job_id, "verify.completed", summary)
+            sync_repo_to_db(store.root)
+        return {"job_id": job_id, **summary, "verify_file": str(verify_path)}
+
+    runnable = [name for name in selected_names if (wt / comp_by_name[name]["dir"]).exists()]
+    clamp_note = (
+        f"[verify] clamped --vitest-workers {vitest_workers} -> {eff_vitest_workers} (factory/config.json cap)\n"
+        if vitest_clamped
+        else ""
+    )
+    atomic_write_text(
+        verify_log,
+        f"verify started at {utc_now_iso()} (pid={os.getpid()}) commit={head_sha} scope={overall_scope} components={','.join(runnable)}\n"
+        + clamp_note,
+    )
+    atomic_write_text(
+        verify_path,
+        _render_python_ts_verify_md(
+            verdict="RUNNING",
+            head_sha=head_sha,
+            base=base,
+            elapsed=0,
+            results=[],
+            all_regressions=[],
+            all_pre_existing=[],
+            all_known=[],
+            pre_check_failures=[],
+            verify_log=verify_log,
+            in_progress_note=f"Started at {utc_now_iso()} (pid {os.getpid()}). Running (scope={overall_scope}): {', '.join(runnable)}.",
+            scope=overall_scope,
+        ),
+    )
+
+    # Prepare workspace root node_modules and root .env for worktrees
+    _prepare_frontend_node_modules(store.root, wt, log_file=verify_log)
+    _copy_env_file_if_missing(store.root, wt)
+
+    results: list[dict[str, Any]] = []
+    all_known: list[str] = []
+    all_pre_existing: list[str] = []
+    all_regressions: list[str] = []
+    pre_check_failures: list[str] = []
+    pending_baseline: list[tuple[str, list[str]]] = []
+
+    with _verify_pid_guard(job_dir), tempfile.TemporaryDirectory(prefix=f"verify-{job_id}-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        for comp_name in runnable:
+            comp_spec = comp_by_name[comp_name]
+            res = _run_node_ts_component(
+                comp_spec,
+                store.root,
+                wt,
+                changed,
+                tmp_dir,
+                scope=comp_scopes.get(comp_name, overall_scope),
+                vitest_workers=eff_vitest_workers,
+                always_include=_resolve_component_always_include(verify_cfg, comp_name),
+                affected_max_depth=affected_max_depth,
+                affected_max_indirect=affected_max_indirect,
+                timeout=timeout,
+                pre_timeout=eff_pre_timeout,
+                log_file=verify_log,
+            )
+            known_entries = load_known_entries(kf_path, comp_name)
+            for pc in res["pre_checks"]:
+                if pc.get("timed_out"):
+                    pre_check_failures.append(f"{comp_name} {pc['name']} timed out")
+                elif pc["exit_code"] != 0:
+                    pre_check_failures.append(f"{comp_name} {pc['name']} (exit {pc['exit_code']})")
+            if res.get("timed_out"):
+                pre_check_failures.append(f"{comp_name} test suite timed out after {timeout}s")
+            elif res["collection_or_runtime_error"]:
+                pre_check_failures.append(f"{comp_name} test runner exited {res['test_exit_code']} with no parsed failures")
+
+            comp_known = [fid for fid in res["failed_ids"] if fid in known_entries]
+            comp_new = [fid for fid in res["failed_ids"] if fid not in known_entries]
+            res["known"] = comp_known
+            res["new"] = comp_new
+            res["pre_existing_unlisted"] = []
+            res["regressions"] = []
+            all_known.extend(f"{comp_name}: {k}" for k in comp_known)
+            results.append(res)
+
+            if comp_new:
+                if effective_no_baseline:
+                    res["regressions"] = comp_new
+                    all_regressions.extend(f"{comp_name}: {r}" for r in comp_new)
+                else:
+                    pending_baseline.append((comp_name, comp_new))
+
+            atomic_write_text(
+                verify_path,
+                _render_python_ts_verify_md(
+                    verdict="RUNNING",
+                    head_sha=head_sha,
+                    base=base,
+                    elapsed=int(time.monotonic() - started),
+                    results=results,
+                    all_regressions=all_regressions,
+                    all_pre_existing=all_pre_existing,
+                    all_known=all_known,
+                    pre_check_failures=pre_check_failures,
+                    verify_log=verify_log,
+                    in_progress_note=f"Completed {comp_name}. Continuing...",
+                    scope=overall_scope,
+                ),
+            )
+
+        if pending_baseline:
+            baseline_wt = store.root / ".worktrees" / f".verify-baseline-{job_id}"
+            try:
+                if baseline_wt.exists():
+                    subprocess.run(
+                        ["git", "-C", str(store.root), "worktree", "remove", "--force", str(baseline_wt)],
+                        capture_output=True,
+                        text=True,
+                    )
+                subprocess.run(
+                    ["git", "-C", str(store.root), "worktree", "add", "--detach", str(baseline_wt), base],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                _prepare_frontend_node_modules(store.root, baseline_wt, log_file=verify_log)
+                _copy_env_file_if_missing(store.root, baseline_wt)
+                for comp_name, comp_new in pending_baseline:
+                    comp_spec = comp_by_name[comp_name]
+                    comp_rel = comp_spec["dir"]
+                    base_comp = baseline_wt / comp_rel
+                    if not base_comp.exists():
+                        pre_ex, regs = [], list(comp_new)
+                    else:
+                        _prepare_frontend_node_modules(store.root / comp_rel, base_comp, log_file=verify_log)
+                        _copy_env_file_if_missing(store.root / comp_rel, base_comp)
+                        target_files = sorted({tid.split(" > ", 1)[0] for tid in comp_new})
+                        existing_targets = [f for f in target_files if (base_comp / f).exists()]
+                        if not existing_targets:
+                            pre_ex, regs = [], list(comp_new)
+                        else:
+                            b_json = tmp_dir / f"baseline-{comp_name}-vitest.json"
+                            b_cmd = ["npx", "vitest", "run"]
+                            if comp_spec.get("config_file"):
+                                b_cmd.extend(["-c", comp_spec["config_file"]])
+                            b_cmd.extend(existing_targets)
+                            if eff_vitest_workers:
+                                b_cmd.extend(["--maxWorkers", str(eff_vitest_workers)])
+                            b_cmd.extend(["--reporter=dot", "--reporter=json", f"--outputFile.json={b_json}"])
+                            run_cmd(b_cmd, base_comp, timeout=timeout, log_file=verify_log, env=comp_spec.get("env") or None)
+                            base_failed = set(parse_vitest_json(b_json, base_comp)["failed_ids"]) if b_json.exists() else set()
+                            pre_ex = [tid for tid in comp_new if tid in base_failed]
+                            regs = [tid for tid in comp_new if tid not in base_failed]
+                    target_res = next(r for r in results if r["component"] == comp_name)
+                    target_res["pre_existing_unlisted"] = pre_ex
+                    target_res["regressions"] = regs
+                    all_pre_existing.extend(f"{comp_name}: {p}" for p in pre_ex)
+                    all_regressions.extend(f"{comp_name}: {r}" for r in regs)
+            finally:
+                if baseline_wt.exists():
+                    subprocess.run(
+                        ["git", "-C", str(store.root), "worktree", "remove", "--force", str(baseline_wt)],
+                        capture_output=True,
+                        text=True,
+                    )
+
+    elapsed = int(time.monotonic() - started)
+    status = "PASS" if (not pre_check_failures and not all_regressions) else "FAIL"
+
+    atomic_write_text(
+        verify_path,
+        _render_python_ts_verify_md(
+            verdict=status,
+            head_sha=head_sha,
+            base=base,
+            elapsed=elapsed,
+            results=results,
+            all_regressions=all_regressions,
+            all_pre_existing=all_pre_existing,
+            all_known=all_known,
+            pre_check_failures=pre_check_failures,
+            verify_log=verify_log,
+            scope=overall_scope,
+        ),
+    )
+
+    affected_summary: dict[str, Any] = {}
+    for r in results:
+        if r.get("scope") == "affected" and isinstance(r.get("affected"), dict):
+            aff = r["affected"]
+            affected_summary[r["component"]] = {
+                "mode": "affected",
+                "selected_count": int(aff.get("selected_count") or 0),
+                "total_test_files": int(aff.get("total_test_files") or 0),
+                "reasons": aff.get("reasons") or {},
+            }
+
+    summary = {
+        "status": status,
+        "scope": overall_scope,
+        "head_sha": head_sha,
+        "regressions": all_regressions,
+        "known_failures": len(all_known),
+        "pre_existing_unlisted": all_pre_existing,
+        "pre_check_failures": pre_check_failures,
+        "duration_seconds": elapsed,
+    }
+    if affected_summary:
+        summary["affected"] = affected_summary
     if standalone_out is not None:
         atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
     else:

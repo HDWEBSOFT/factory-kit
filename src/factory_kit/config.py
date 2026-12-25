@@ -656,6 +656,17 @@ def load_repo_config(root: Path) -> dict[str, Any]:
         return json.load(fh)
 
 
+def resolve_project_slug(root: Path) -> str:
+    """Return configured `project.slug` from factory/config.json, falling back to directory detection."""
+    repo_cfg = load_repo_config(root)
+    proj = repo_cfg.get("project")
+    if isinstance(proj, dict):
+        slug = str(proj.get("slug") or "").strip()
+        if slug:
+            return slug
+    return detect_project(root)["slug"]
+
+
 def load_repo_policy(root: Path, stack_hint: str | None = None) -> dict[str, Any]:
     repo_cfg = load_repo_config(root)
     stack = stack_hint or repo_cfg.get("project", {}).get("stack")

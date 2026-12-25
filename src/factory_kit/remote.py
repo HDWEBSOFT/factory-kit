@@ -36,10 +36,10 @@ from factory_kit.adapters.herdr import (
     write_remote_file,
 )
 from factory_kit.config import (
-    detect_project,
     get_machines_config,
     load_remote_config,
     load_repo_policy,
+    resolve_project_slug,
     utc_now_iso,
 )
 from factory_kit.ingest import RepoBoardStore, atomic_write_text
@@ -534,6 +534,15 @@ def _extract_fallback_commands(policy: dict[str, Any], pytest_workers: str | Non
             if str(fc).strip():
                 cmds.append(str(fc).strip())
         return cmds
+    if kind == "node-ts":
+        cmds = []
+        vw = f"--maxWorkers={shlex.quote(str(vitest_workers))}" if vitest_workers else ""
+        for item in verify_cfg.get("components") or []:
+            if isinstance(item, dict):
+                cdir = str(item.get("dir") or item.get("name") or "").strip().strip("/")
+                if cdir:
+                    cmds.append(f"cd {shlex.quote(cdir)} && npx vitest run {vw}".strip())
+        return cmds
     if kind == "python-ts":
         cmds = []
         pw = f"-n {shlex.quote(str(pytest_workers))}" if pytest_workers else ""
@@ -560,15 +569,18 @@ def run_remote_verify(
     keep_pane: bool = False,
     project_slug: str | None = None,
     on_queue_wait: Any | None = None,
+    scope: str | None = None,
+    standalone_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Run full verification for a job on a remote machine via `hc --on <machine>`."""
+    """Run verification for a job (or standalone suite) on a remote machine via `hc --on <machine>`."""
     from factory_kit.workflow import sync_repo_to_db
 
     resolved_root = root.expanduser().resolve()
     wt = worktree.expanduser().resolve()
-    slug = project_slug or detect_project(resolved_root)["slug"]
+    slug = project_slug or resolve_project_slug(resolved_root)
     store = RepoBoardStore(resolved_root, project_slug=slug)
-    store.get_job(job_id)
+    if standalone_out is None:
+        store.get_job(job_id)
 
     m_check = check_remote_machine(resolved_root, machine_id)
     if not m_check["online"]:
@@ -580,12 +592,13 @@ def run_remote_verify(
     eff_timeout = int(timeout or verify_cfg.get("timeout") or 1200)
     eff_pytest = pytest_workers if pytest_workers is not None else m_check.get("pytest_workers")
     eff_vitest = vitest_workers if vitest_workers is not None else m_check.get("vitest_workers")
+    eff_scope = str(scope or verify_cfg.get("scope") or "").strip().lower() or None
 
     hc_machine = m_check["hc_machine"]
     remote_root = m_check["root_path"]
     fk_bin = m_check["factory_kit_bin"]
 
-    job_dir = store.factory_dir / "jobs" / job_id
+    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
     local_verify_md = job_dir / "verify.md"
     local_verify_log = job_dir / "verify.log"
@@ -639,6 +652,8 @@ def run_remote_verify(
             ]
             if no_baseline:
                 fk_cmd.append("--no-baseline")
+            if eff_scope:
+                fk_cmd.extend(["--scope", eff_scope])
             if components_override:
                 fk_cmd.extend(["--components", ",".join(components_override)])
             if eff_pytest is not None:
@@ -762,9 +777,12 @@ def run_remote_verify(
                     f"VERDICT: {summary['status']}\n\nRemote verify on `{machine_id}` (`{head_sha}`) in {elapsed}s.\n\n{err_lines}\n",
                 )
 
-            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
-            store.emit_event(job_id, "verify.completed", summary)
-            sync_repo_to_db(resolved_root)
+            if standalone_out is not None:
+                atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+            else:
+                store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+                store.emit_event(job_id, "verify.completed", summary)
+                sync_repo_to_db(resolved_root)
 
             return {
                 "job_id": job_id,

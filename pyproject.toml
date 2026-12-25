@@ -33,8 +33,7 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/factory_kit"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"web/dist" = "factory_kit/web_dist"
+[tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
