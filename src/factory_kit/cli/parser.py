@@ -144,6 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_us.add_argument("job_id", nargs="?", help="Optional job ID for detailed per-model and per-role breakdown")
     p_us.add_argument("--project", help="Restrict summary or locate job in one project slug")
     p_us.add_argument("--sync", action="store_true", help="Scan local Claude Code, Codex, and Pi transcripts before reporting")
+    p_us.add_argument("--rebuild", action="store_true", help="Replace existing usage.json records cleanly during --sync")
     p_us.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_uh = sub.add_parser("usage-hook", help="Internal Stop/SubagentStop hook handler capturing token usage from stdin")

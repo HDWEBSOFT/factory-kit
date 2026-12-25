@@ -43,12 +43,13 @@ def cmd_usage_hook(args: argparse.Namespace) -> int:
 def cmd_usage(args: argparse.Namespace) -> int:
     job_id = getattr(args, "job_id", None)
     do_sync = bool(getattr(args, "sync", False))
+    do_rebuild = bool(getattr(args, "rebuild", False))
     as_json = bool(getattr(args, "json", False))
 
     if job_id:
         root = _resolve_repo_for_cli(args.root, args.project)
-        if do_sync:
-            collect_for_job(root, job_id)
+        if do_sync or do_rebuild:
+            collect_for_job(root, job_id, replace=do_rebuild)
         engine = create_db_engine()
         init_db(engine)
         with session_scope(engine) as session:
@@ -120,14 +121,14 @@ def cmd_usage(args: argparse.Namespace) -> int:
     init_db(engine)
     with session_scope(engine) as session:
         ingest_all(session)
-        if do_sync:
+        if do_sync or do_rebuild:
             stmt = select(Job, Project).join(Project, Job.project_id == Project.id)
             if args.project:
                 stmt = stmt.where(Project.slug == args.project)
             pairs = session.execute(stmt).all()
             synced_projects: set[int] = set()
             for j, p in pairs:
-                collect_for_job(Path(p.root_path), j.job_key)
+                collect_for_job(Path(p.root_path), j.job_key, replace=do_rebuild)
                 synced_projects.add(p.id)
             if synced_projects:
                 for proj in session.execute(select(Project).where(Project.id.in_(synced_projects))).scalars().all():

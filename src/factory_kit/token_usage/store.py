@@ -23,7 +23,9 @@ from factory_kit.token_usage.models import (
 )
 from factory_kit.token_usage.pi import collect_pi_turns
 
-USAGE_SCHEMA_VERSION = 1
+# Schema v2 uses strict session/subagent ownership attribution (no raw tool_result grep).
+# Legacy v1 files are automatically rebuilt cleanly during `collect_for_job`.
+USAGE_SCHEMA_VERSION = 2
 
 
 def usage_file_path(root: Path, job_id: str) -> Path:
@@ -78,20 +80,26 @@ def upsert_job_usage_records(
     root: Path,
     job_id: str,
     new_records: list[UsageRecord],
+    *,
+    replace: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently merge `new_records` into `factory/jobs/<job-id>/usage.json`."""
+    """Idempotently merge (or cleanly replace) records in `factory/jobs/<job-id>/usage.json`."""
     path = usage_file_path(root, job_id)
     now = utc_now_iso()
     with _usage_lock(path):
         current = read_job_usage_file(root, job_id)
-        by_key: dict[str, UsageRecord] = {}
-        for raw_rec in current.get("records") or []:
-            if isinstance(raw_rec, dict):
-                rec = UsageRecord.from_dict(raw_rec)
-                if rec.record_key:
-                    by_key[rec.record_key] = rec
+        current_ver = int(current.get("schema_version") or 1)
+        do_replace = bool(replace) or (path.exists() and current_ver < USAGE_SCHEMA_VERSION)
 
-        changed = False
+        by_key: dict[str, UsageRecord] = {}
+        if not do_replace:
+            for raw_rec in current.get("records") or []:
+                if isinstance(raw_rec, dict):
+                    rec = UsageRecord.from_dict(raw_rec)
+                    if rec.record_key:
+                        by_key[rec.record_key] = rec
+
+        changed = do_replace
         for rec in new_records:
             if not rec.record_key or rec.total_tokens <= 0:
                 continue
@@ -121,7 +129,7 @@ def upsert_job_usage_records(
             "records": [r.to_dict() for r in ordered],
             "summary": summary,
         }
-        if changed or (ordered and not path.exists()):
+        if (changed and (ordered or path.exists())) or (ordered and not path.exists()):
             _atomic_write_json(path, payload)
         return payload
 
@@ -159,6 +167,7 @@ def collect_for_dispatch(
     norm_role = normalize_usage_role(role)
     since_ts, until_ts = _pad_window(started_at, finished_at)
     overrides = get_pricing_overrides()
+    _job, known_jobs = _read_board_context(root.expanduser().resolve(), job_id)
 
     collected_records: list[UsageRecord] = []
     if kind == "claude":
@@ -166,6 +175,7 @@ def collect_for_dispatch(
             worktree=cwd,
             repo_root=None,
             job_id=job_id,
+            known_jobs=known_jobs,
             since_ts=since_ts,
             until_ts=until_ts,
             role_override=norm_role,
@@ -176,6 +186,7 @@ def collect_for_dispatch(
             worktree=cwd,
             repo_root=None,
             job_id=job_id,
+            known_jobs=known_jobs,
             since_ts=since_ts,
             until_ts=until_ts,
             role_override=norm_role,
@@ -186,6 +197,7 @@ def collect_for_dispatch(
             worktree=cwd,
             repo_root=None,
             job_id=job_id,
+            known_jobs=known_jobs,
             since_ts=since_ts,
             until_ts=until_ts,
             role_override=norm_role,
@@ -207,31 +219,35 @@ def collect_for_dispatch(
     return upsert_job_usage_records(root, job_id, collected_records)
 
 
-def _read_board_job(root: Path, job_id: str) -> dict[str, Any] | None:
+def _read_board_context(root: Path, job_id: str) -> tuple[dict[str, Any] | None, frozenset[str]]:
     board_path = root / "factory" / "board.json"
     if not board_path.exists():
-        return None
+        return None, frozenset()
     try:
         data = json.loads(board_path.read_text(encoding="utf-8"))
-        for j in data.get("jobs") or []:
-            if isinstance(j, dict) and j.get("id") == job_id:
-                return j
+        jobs = [j for j in (data.get("jobs") or []) if isinstance(j, dict) and j.get("id")]
+        known = frozenset(str(j["id"]) for j in jobs)
+        for j in jobs:
+            if j.get("id") == job_id:
+                return j, known
+        return None, known
     except (OSError, json.JSONDecodeError):
-        pass
-    return None
+        return None, frozenset()
 
 
 def collect_for_job(
     root: Path,
     job_id: str,
     *,
+    replace: bool = False,
     claude_projects_dir: Path | None = None,
     codex_sessions_dir: Path | None = None,
     pi_sessions_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Scan Claude Code, Codex, and Pi transcripts for a job and merge into `usage.json`."""
+    """Scan Claude Code, Codex, and Pi transcripts for a job and persist `usage.json`."""
     resolved_root = root.expanduser().resolve()
-    job = _read_board_job(resolved_root, job_id) or {}
+    job_obj, known_jobs = _read_board_context(resolved_root, job_id)
+    job = job_obj or {}
     wt_rel = str(job.get("worktree") or f".worktrees/{job_id}")
     wt_path = Path(wt_rel) if Path(wt_rel).is_absolute() else (resolved_root / wt_rel)
 
@@ -244,6 +260,9 @@ def collect_for_job(
     default_round = int(job.get("round") or 0)
 
     records: list[UsageRecord] = []
+    # Track (runtime, session_id, agent_id) already attributed by explicit dispatch windows so the
+    # general scan never double-counts the same session under a different inferred role/round.
+    claimed_slices: set[tuple[str, str, str]] = set()
 
     # 1. Exact dispatch windows recorded on job.runtime.dispatches
     runtime_obj = job.get("runtime") if isinstance(job.get("runtime"), dict) else {}
@@ -257,8 +276,10 @@ def collect_for_job(
         d_since, d_until = _pad_window(disp.get("started_at"), disp.get("finished_at"))
         if d_kind == "claude":
             d_groups = collect_claude_turns(
-                worktree=d_cwd,
+                worktree=d_cwd if d_cwd != resolved_root else None,
+                repo_root=resolved_root if d_cwd == resolved_root else None,
                 job_id=job_id,
+                known_jobs=known_jobs,
                 since_ts=d_since,
                 until_ts=d_until,
                 role_override=d_role,
@@ -266,8 +287,10 @@ def collect_for_job(
             )
         elif d_kind == "codex":
             d_groups = collect_codex_turns(
-                worktree=d_cwd,
+                worktree=d_cwd if d_cwd != resolved_root else None,
+                repo_root=resolved_root if d_cwd == resolved_root else None,
                 job_id=job_id,
+                known_jobs=known_jobs,
                 since_ts=d_since,
                 until_ts=d_until,
                 role_override=d_role,
@@ -275,8 +298,10 @@ def collect_for_job(
             )
         elif d_kind == "pi":
             d_groups = collect_pi_turns(
-                worktree=d_cwd,
+                worktree=d_cwd if d_cwd != resolved_root else None,
+                repo_root=resolved_root if d_cwd == resolved_root else None,
                 job_id=job_id,
+                known_jobs=known_jobs,
                 since_ts=d_since,
                 until_ts=d_until,
                 role_override=d_role,
@@ -285,16 +310,17 @@ def collect_for_job(
         else:
             d_groups = []
         for turns, eff_role, _rnd in d_groups:
-            records.extend(
-                aggregate_turns_to_records(
-                    turns,
-                    role=eff_role or d_role,
-                    round_num=d_round,
-                    pricing_overrides=overrides,
-                )
+            agg = aggregate_turns_to_records(
+                turns,
+                role=eff_role or d_role,
+                round_num=d_round,
+                pricing_overrides=overrides,
             )
+            for rec in agg:
+                claimed_slices.add((rec.runtime, rec.session_id, rec.agent_id))
+            records.extend(agg)
 
-    # 2. General scan across Claude, Codex, and Pi for worktree + job-mentioning repo-root sessions
+    # 2. General scan across Claude, Codex, and Pi for worktree + strictly-owned repo-root sessions
     for collector_fn, kw_dir_name, custom_dir in (
         (collect_claude_turns, "claude_projects_dir", claude_projects_dir),
         (collect_codex_turns, "codex_sessions_dir", codex_sessions_dir),
@@ -304,19 +330,29 @@ def collect_for_job(
             "worktree": wt_path,
             "repo_root": resolved_root,
             "job_id": job_id,
+            "known_jobs": known_jobs,
             "since_ts": since_ts,
             "until_ts": until_ts,
             kw_dir_name: custom_dir,
         }
         for turns, eff_role, inferred_rnd in collector_fn(**kwargs):
-            rnd = inferred_rnd if inferred_rnd > 0 else (0 if eff_role in ("spec_writer", "orchestrator") else default_round)
+            unclaimed = [
+                t for t in turns if (t.runtime, t.session_id, t.agent_id) not in claimed_slices
+            ]
+            if not unclaimed:
+                continue
+            rnd = (
+                inferred_rnd
+                if inferred_rnd > 0
+                else (0 if eff_role in ("spec_writer", "orchestrator") else default_round)
+            )
             records.extend(
                 aggregate_turns_to_records(
-                    turns,
+                    unclaimed,
                     role=eff_role,
                     round_num=rnd,
                     pricing_overrides=overrides,
                 )
             )
 
-    return upsert_job_usage_records(resolved_root, job_id, records)
+    return upsert_job_usage_records(resolved_root, job_id, records, replace=replace)

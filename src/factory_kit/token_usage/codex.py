@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
+from functools import lru_cache
 from pathlib import Path
 
 from factory_kit.token_usage.models import (
@@ -13,6 +15,9 @@ from factory_kit.token_usage.models import (
     parse_iso_utc,
     timestamp_in_window,
 )
+
+_JOB_PATH_RE = re.compile(r"(?:\.worktrees|factory/jobs)/([A-Za-z0-9][A-Za-z0-9._-]*)")
+_JOB_PHRASE_RE = re.compile(r"\bfactory\s+job\s+([A-Za-z0-9][A-Za-z0-9._-]*)", re.IGNORECASE)
 
 
 def default_codex_sessions_dir() -> Path:
@@ -50,19 +55,82 @@ def _read_codex_session_meta(path: Path) -> tuple[str, str]:
     return session_id, cwd
 
 
-def _file_mentions_job(path: Path, job_id: str) -> bool:
-    if not job_id:
-        return False
-    needles = (f"factory/jobs/{job_id}", f".worktrees/{job_id}", job_id)
+@lru_cache(maxsize=2048)
+def _cached_codex_owner_job(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+    known_jobs: frozenset[str] | None,
+) -> str:
+    """Extract the explicit owner job ID from the session's initial user prompt (never tool outputs)."""
+    path = Path(path_str)
+    prompts: list[str] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                for n in needles:
-                    if n in line:
-                        return True
+            for idx, line in enumerate(fh):
+                if idx >= 80 or len(prompts) >= 3:
+                    break
+                if '"user"' not in line and '"user_message"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                etype = entry.get("type")
+                payload = entry.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if etype == "event_msg" and payload.get("type") == "user_message":
+                    msg_txt = payload.get("message") or payload.get("text")
+                    if isinstance(msg_txt, str) and msg_txt.strip():
+                        prompts.append(msg_txt[:4000])
+                elif etype == "response_item" and payload.get("role") == "user":
+                    content = payload.get("content")
+                    if isinstance(content, str) and content.strip():
+                        prompts.append(content[:4000])
+                    elif isinstance(content, list):
+                        parts = [
+                            p.get("text", "")
+                            for p in content
+                            if isinstance(p, dict) and p.get("type") in ("input_text", "text")
+                        ]
+                        txt = "\n".join(p for p in parts if p.strip())
+                        if txt:
+                            prompts.append(txt[:4000])
+    except OSError:
+        return ""
+
+    combined = "\n".join(prompts)
+    if not combined:
+        return ""
+    for pattern in (_JOB_PATH_RE, _JOB_PHRASE_RE):
+        for m in pattern.finditer(combined):
+            cand = m.group(1).strip().rstrip(".,:;)'\"`")
+            if cand and (known_jobs is None or cand in known_jobs):
+                return cand
+    if known_jobs:
+        for jid in sorted(known_jobs, key=len, reverse=True):
+            if jid in combined:
+                return jid
+    return ""
+
+
+def _codex_session_matches_job(
+    path: Path,
+    job_id: str,
+    *,
+    known_jobs: frozenset[str] | None = None,
+) -> bool:
+    if not job_id:
+        return False
+    try:
+        st = path.stat()
     except OSError:
         return False
-    return False
+    owner = _cached_codex_owner_job(str(path.resolve()), st.st_mtime_ns, st.st_size, known_jobs)
+    return owner == job_id
 
 
 def parse_codex_rollout(
@@ -219,6 +287,7 @@ def collect_codex_turns(
     worktree: Path | None = None,
     repo_root: Path | None = None,
     job_id: str | None = None,
+    known_jobs: set[str] | frozenset[str] | None = None,
     since_ts: str | None = None,
     until_ts: str | None = None,
     role_override: str | None = None,
@@ -234,6 +303,7 @@ def collect_codex_turns(
 
     since_dt = parse_iso_utc(since_ts)
     until_dt = parse_iso_utc(until_ts)
+    kj = frozenset(known_jobs) if known_jobs is not None else None
     results: list[tuple[list[TokenTurn], str, int]] = []
 
     for fpath in _iter_candidate_rollouts(base_dir, since_dt, until_dt):
@@ -245,7 +315,7 @@ def collect_codex_turns(
         if not matched_wt and not matched_root:
             continue
         if matched_root and not matched_wt:
-            if not job_id or not _file_mentions_job(fpath, job_id):
+            if not job_id or not _codex_session_matches_job(fpath, job_id, known_jobs=kj):
                 continue
         turns = parse_codex_rollout(
             fpath,

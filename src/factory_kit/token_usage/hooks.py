@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from factory_kit.config import get_pricing_overrides
-from factory_kit.token_usage.claude import infer_claude_transcript_meta, parse_claude_transcript
+from factory_kit.token_usage.claude import (
+    infer_claude_transcript_meta,
+    parse_claude_main_session_for_job,
+    parse_claude_transcript,
+    resolve_main_session_owner_jobs,
+)
 from factory_kit.token_usage.models import aggregate_turns_to_records, normalize_usage_role
 from factory_kit.token_usage.store import upsert_job_usage_records
 
@@ -34,48 +39,70 @@ def _find_factory_root(cwd: Path) -> Path | None:
     return None
 
 
+def _load_board_jobs(root: Path) -> list[dict[str, Any]]:
+    board_path = root / "factory" / "board.json"
+    if not board_path.exists():
+        return []
+    try:
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        return [j for j in (board.get("jobs") or []) if isinstance(j, dict) and j.get("id")]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
 def _resolve_job_for_hook(
     root: Path,
     cwd: Path,
-    text_sample: str,
-) -> tuple[str | None, int]:
-    """Infer `(job_id, round_num)` from worktree path, transcript text, or single active job."""
-    board_path = root / "factory" / "board.json"
-    if not board_path.exists():
-        return None, 0
-    try:
-        board = json.loads(board_path.read_text(encoding="utf-8"))
-        jobs = [j for j in (board.get("jobs") or []) if isinstance(j, dict) and j.get("id")]
-    except (OSError, json.JSONDecodeError):
-        return None, 0
-
+    *,
+    transcript_path: Path,
+    is_subagent: bool,
+    jobs: list[dict[str, Any]],
+) -> tuple[str | None, int, bool]:
+    """Infer `(job_id, round_num, is_multi_job_main)` strictly without grepping tool outputs."""
     by_id = {str(j["id"]): j for j in jobs}
+    known_jobs = frozenset(by_id.keys())
 
     # 1. Exact match from cwd inside .worktrees/<job-id>
     cwd_norm = str(cwd.expanduser().resolve()).replace("\\", "/")
     m_cwd = _JOB_ID_IN_PATH_RE.search(cwd_norm)
     if m_cwd and m_cwd.group(1) in by_id:
         j = by_id[m_cwd.group(1)]
-        return str(j["id"]), int(j.get("round") or 0)
+        return str(j["id"]), int(j.get("round") or 0), False
 
-    # 2. Explicit reference in subagent/session prompt text (factory/jobs/<job-id> or .worktrees/<job-id>)
-    if text_sample:
-        for m in _JOB_ID_IN_PATH_RE.finditer(text_sample):
-            cand = m.group(1)
-            if cand in by_id:
-                j = by_id[cand]
-                return str(j["id"]), int(j.get("round") or 0)
-        for jid, j in by_id.items():
-            if jid in text_sample:
-                return jid, int(j.get("round") or 0)
+    if is_subagent:
+        meta = infer_claude_transcript_meta(transcript_path, known_jobs=known_jobs)
+        owner = str(meta.get("owner_job_id") or "")
+        if owner and owner in by_id:
+            j = by_id[owner]
+            return owner, int(j.get("round") or 0), False
+        # Subagent without explicit job in first prompt: inherit sole parent session owner if available
+        if transcript_path.parent.name == "subagents":
+            parent_main = transcript_path.parent.parent.with_suffix(".jsonl")
+            if parent_main.exists():
+                owners, _last = resolve_main_session_owner_jobs(parent_main, known_jobs=known_jobs)
+                if len(owners) == 1:
+                    sole = next(iter(owners))
+                    if sole in by_id:
+                        j = by_id[sole]
+                        return sole, int(j.get("round") or 0), False
+    else:
+        owners, last_active = resolve_main_session_owner_jobs(transcript_path, known_jobs=known_jobs)
+        if len(owners) == 1:
+            sole = next(iter(owners))
+            if sole in by_id:
+                j = by_id[sole]
+                return sole, int(j.get("round") or 0), False
+        if len(owners) > 1 and last_active in by_id:
+            j = by_id[last_active]
+            return last_active, int(j.get("round") or 0), True
 
-    # 3. Single active non-terminal job in the repo
+    # Fallback: single active non-terminal job in the repo ONLY when transcript has no job signal at all
     active = [j for j in jobs if str(j.get("stage") or "") not in ("merged", "failed")]
     if len(active) == 1:
         j = active[0]
-        return str(j["id"]), int(j.get("round") or 0)
+        return str(j["id"]), int(j.get("round") or 0), False
 
-    return None, 0
+    return None, 0, False
 
 
 def process_usage_hook_payload(payload: dict[str, Any], runtime: str = "claude") -> dict[str, Any]:
@@ -93,17 +120,31 @@ def process_usage_hook_payload(payload: dict[str, Any], runtime: str = "claude")
 
     agent_transcript = str(payload.get("agent_transcript_path") or "").strip()
     main_transcript = str(payload.get("transcript_path") or "").strip()
-    transcript_path = Path(agent_transcript or main_transcript).expanduser() if (agent_transcript or main_transcript) else None
+    transcript_path = (
+        Path(agent_transcript or main_transcript).expanduser()
+        if (agent_transcript or main_transcript)
+        else None
+    )
     if transcript_path is None or not transcript_path.exists():
         return {"recorded": False, "reason": "missing_transcript"}
 
-    meta = infer_claude_transcript_meta(transcript_path)
-    job_id, board_round = _resolve_job_for_hook(root, cwd, str(meta.get("text_sample") or ""))
-    if not job_id:
-        return {"recorded": False, "reason": "no_matching_job"}
+    jobs = _load_board_jobs(root)
+    known_jobs = frozenset(str(j["id"]) for j in jobs)
+    meta = infer_claude_transcript_meta(transcript_path, known_jobs=known_jobs)
 
     agent_type = str(payload.get("agent_type") or "").strip()
     is_subagent = bool(agent_transcript or agent_type or meta.get("agent_id"))
+
+    job_id, board_round, is_multi_job_main = _resolve_job_for_hook(
+        root,
+        cwd,
+        transcript_path=transcript_path,
+        is_subagent=is_subagent,
+        jobs=jobs,
+    )
+    if not job_id:
+        return {"recorded": False, "reason": "no_matching_job"}
+
     if agent_type:
         eff_role = normalize_usage_role(agent_type)
     elif is_subagent:
@@ -114,7 +155,16 @@ def process_usage_hook_payload(payload: dict[str, Any], runtime: str = "claude")
     inferred_round = int(meta.get("inferred_round") or 0)
     eff_round = inferred_round if inferred_round > 0 else (0 if eff_role in ("spec_writer", "orchestrator") else board_round)
 
-    turns = parse_claude_transcript(transcript_path, role_override=eff_role)
+    if is_multi_job_main and not is_subagent:
+        turns = parse_claude_main_session_for_job(
+            transcript_path,
+            target_job_id=job_id,
+            known_jobs=known_jobs,
+            role_override=eff_role,
+        )
+    else:
+        turns = parse_claude_transcript(transcript_path, role_override=eff_role)
+
     if not turns:
         return {"recorded": False, "reason": "no_usage_turns", "job_id": job_id}
 

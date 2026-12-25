@@ -542,3 +542,310 @@ def test_merge_usage_hooks_is_idempotent():
     assert added2 is False
     assert len(settings["hooks"]["SubagentStop"]) == 1
     assert len(settings["hooks"]["Stop"]) == 1
+
+
+def test_cross_job_isolation_role_inference_and_v1_rebuild(tmp_path: Path, monkeypatch):
+    """Concurrent jobs mentioning sibling job IDs in tool outputs must never cross-contaminate."""
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / "fk_home"))
+    repo = tmp_path / "repo"
+    (repo / "factory" / "jobs" / "076-job-a").mkdir(parents=True)
+    (repo / "factory" / "jobs" / "079-job-b").mkdir(parents=True)
+    (repo / "factory" / "board.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "076-job-a",
+                        "title": "Job A",
+                        "stage": "merged",
+                        "round": 1,
+                        "worktree": ".worktrees/076-job-a",
+                        "started_at": "2026-12-25T16:00:00Z",
+                        "updated": "2026-12-25T17:00:00Z",
+                    },
+                    {
+                        "id": "079-job-b",
+                        "title": "Job B",
+                        "stage": "needs-human",
+                        "round": 1,
+                        "worktree": ".worktrees/079-job-b",
+                        "started_at": "2026-12-25T16:20:00Z",
+                        "updated": "2026-12-25T17:05:00Z",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    claude_root = tmp_path / "claude_projects"
+    pdir = claude_root / encode_claude_project_dir(repo)
+
+    # Session A belongs to 076-job-a, but its tool_result and an accidental command mention 079-job-b
+    _write_jsonl(
+        pdir / "sess-a.jsonl",
+        [
+            {
+                "type": "user",
+                "cwd": str(repo),
+                "sessionId": "sess-a",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/factory</command-name><command-args>ready 076-job-a</command-args>",
+                },
+            },
+            {
+                "type": "user",
+                "cwd": str(repo),
+                "sessionId": "sess-a",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "content": "factory/jobs/079-job-b/spec.md"}],
+                },
+            },
+            {
+                "type": "assistant",
+                "cwd": str(repo),
+                "sessionId": "sess-a",
+                "timestamp": "2026-12-25T16:30:00Z",
+                "message": {
+                    "id": "m-a-main",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 5000, "output_tokens": 200},
+                },
+            },
+        ],
+    )
+    _write_jsonl(
+        pdir / "sess-a" / "subagents" / "agent-a-build.jsonl",
+        [
+            {
+                "type": "user",
+                "cwd": str(repo),
+                "sessionId": "sess-a",
+                "agentId": "a-build",
+                "message": {"role": "user", "content": "Build factory job 076-job-a, round 1. JOB = factory/jobs/076-job-a"},
+            },
+            {
+                "type": "user",
+                "cwd": str(repo),
+                "sessionId": "sess-a",
+                "agentId": "a-build",
+                "message": {"role": "user", "content": [{"type": "tool_result", "content": ".worktrees/079-job-b"}]},
+            },
+            {
+                "type": "assistant",
+                "cwd": str(repo),
+                "sessionId": "sess-a",
+                "agentId": "a-build",
+                "timestamp": "2026-12-25T16:35:00Z",
+                "message": {
+                    "id": "m-a-sub",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 20, "cache_creation_input_tokens": 9000, "cache_read_input_tokens": 50000, "output_tokens": 500},
+                },
+            },
+        ],
+    )
+
+    # Session B belongs to 079-job-b; spec_writer prompt mentions build.md in instructions but must classify as spec_writer
+    _write_jsonl(
+        pdir / "sess-b.jsonl",
+        [
+            {
+                "type": "assistant",
+                "cwd": str(repo),
+                "sessionId": "sess-b",
+                "timestamp": "2026-12-25T16:25:00Z",
+                "message": {
+                    "id": "m-b-main",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 5, "cache_creation_input_tokens": 500, "cache_read_input_tokens": 2000, "output_tokens": 100},
+                },
+            },
+        ],
+    )
+    _write_jsonl(
+        pdir / "sess-b" / "subagents" / "agent-b-spec.jsonl",
+        [
+            {
+                "type": "user",
+                "cwd": str(repo),
+                "sessionId": "sess-b",
+                "agentId": "b-spec",
+                "message": {
+                    "role": "user",
+                    "content": "Write the spec for factory job 079-job-b. JOB = factory/jobs/079-job-b. Do not create build.md.",
+                },
+            },
+            {
+                "type": "assistant",
+                "cwd": str(repo),
+                "sessionId": "sess-b",
+                "agentId": "b-spec",
+                "timestamp": "2026-12-25T16:26:00Z",
+                "message": {
+                    "id": "m-b-spec",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 4, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 3000, "output_tokens": 200},
+                },
+            },
+        ],
+    )
+
+    # Seed polluted schema v1 usage.json on 079-job-b to verify automatic clean rebuild to v2
+    (repo / "factory" / "jobs" / "079-job-b" / "usage.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "079-job-b",
+                "records": [
+                    {
+                        "record_key": "claude|sess-a|a-build|builder|1|claude-opus-5-6",
+                        "runtime": "claude",
+                        "model": "claude-opus-5-6",
+                        "role": "builder",
+                        "round": 1,
+                        "session_id": "sess-a",
+                        "agent_id": "a-build",
+                        "input_tokens": 20,
+                        "cache_write_tokens": 9000,
+                        "cache_read_tokens": 50000,
+                        "output_tokens": 500,
+                        "total_tokens": 59520,
+                        "turn_count": 1,
+                        "estimated_cost_usd": 1.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res_b = collect_for_job(
+        repo,
+        "079-job-b",
+        claude_projects_dir=claude_root,
+        codex_sessions_dir=tmp_path / "no_codex",
+        pi_sessions_dir=tmp_path / "no_pi",
+    )
+    assert res_b["schema_version"] == 2
+    sids_b = {r["session_id"] for r in res_b["records"]}
+    assert sids_b == {"sess-b"}
+    roles_b = {r["role"] for r in res_b["records"]}
+    assert roles_b == {"orchestrator", "spec_writer"}
+    # sess-b main (2605) + sess-b spec (4204) = 6809; sess-a must be excluded and purged
+    assert res_b["summary"]["total_tokens"] == 6809
+
+    res_a = collect_for_job(
+        repo,
+        "076-job-a",
+        claude_projects_dir=claude_root,
+        codex_sessions_dir=tmp_path / "no_codex",
+        pi_sessions_dir=tmp_path / "no_pi",
+    )
+    assert {r["session_id"] for r in res_a["records"]} == {"sess-a"}
+    assert res_a["summary"]["total_tokens"] == 6210 + 59520
+
+
+def test_multi_job_main_session_splits_turns_without_double_counting(tmp_path: Path, monkeypatch):
+    """A single Claude main session running job 019 then job 020 attributes each turn to exactly one job."""
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / "fk_home"))
+    repo = tmp_path / "repo"
+    (repo / "factory" / "jobs" / "019-first").mkdir(parents=True)
+    (repo / "factory" / "jobs" / "020-second").mkdir(parents=True)
+    (repo / "factory" / "board.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {"id": "019-first", "title": "First", "stage": "merged", "round": 1},
+                    {"id": "020-second", "title": "Second", "stage": "merged", "round": 1},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    claude_root = tmp_path / "claude_projects"
+    pdir = claude_root / encode_claude_project_dir(repo)
+    _write_jsonl(
+        pdir / "shared-sess.jsonl",
+        [
+            # Leading setup turn before job 019 is picked -> attributed to first job (019)
+            {
+                "type": "assistant",
+                "sessionId": "shared-sess",
+                "timestamp": "2026-12-25T10:00:00Z",
+                "message": {
+                    "id": "m0",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 100, "output_tokens": 50},
+                },
+            },
+            {
+                "type": "user",
+                "sessionId": "shared-sess",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/factory</command-name><command-args>ready 019-first</command-args>",
+                },
+            },
+            {
+                "type": "assistant",
+                "sessionId": "shared-sess",
+                "timestamp": "2026-12-25T10:01:00Z",
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 1000, "output_tokens": 200},
+                },
+            },
+            {
+                "type": "user",
+                "sessionId": "shared-sess",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/factory</command-name><command-args>ready 020-second</command-args>",
+                },
+            },
+            {
+                "type": "assistant",
+                "sessionId": "shared-sess",
+                "timestamp": "2026-12-25T10:10:00Z",
+                "message": {
+                    "id": "m2",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 3000, "output_tokens": 400},
+                },
+            },
+        ],
+    )
+    _write_jsonl(
+        pdir / "shared-sess" / "subagents" / "agent-19.jsonl",
+        [
+            {"type": "user", "sessionId": "shared-sess", "agentId": "a19", "message": {"role": "user", "content": "Build factory job 019-first, round 1."}},
+            {"type": "assistant", "sessionId": "shared-sess", "agentId": "a19", "message": {"id": "s19", "model": "claude-opus-5-6", "usage": {"input_tokens": 500, "output_tokens": 50}}},
+        ],
+    )
+    _write_jsonl(
+        pdir / "shared-sess" / "subagents" / "agent-20.jsonl",
+        [
+            {"type": "user", "sessionId": "shared-sess", "agentId": "a20", "message": {"role": "user", "content": "Build factory job 020-second, round 1."}},
+            {"type": "assistant", "sessionId": "shared-sess", "agentId": "a20", "message": {"id": "s20", "model": "claude-opus-5-6", "usage": {"input_tokens": 700, "output_tokens": 70}}},
+        ],
+    )
+
+    r19 = collect_for_job(repo, "019-first", claude_projects_dir=claude_root, codex_sessions_dir=tmp_path / "nc", pi_sessions_dir=tmp_path / "np")
+    r20 = collect_for_job(repo, "020-second", claude_projects_dir=claude_root, codex_sessions_dir=tmp_path / "nc", pi_sessions_dir=tmp_path / "np")
+
+    # 019 gets m0 (150) + m1 (1200) + a19 (550) = 1900
+    assert r19["summary"]["total_tokens"] == 1900
+    # 020 gets m2 (3400) + a20 (770) = 4170
+    assert r20["summary"]["total_tokens"] == 4170

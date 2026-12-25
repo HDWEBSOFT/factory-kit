@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from factory_kit.token_usage.models import (
@@ -14,6 +15,9 @@ from factory_kit.token_usage.models import (
     parse_iso_utc,
     timestamp_in_window,
 )
+
+_JOB_PATH_RE = re.compile(r"(?:\.worktrees|factory/jobs)/([A-Za-z0-9][A-Za-z0-9._-]*)")
+_JOB_PHRASE_RE = re.compile(r"\bfactory\s+job\s+([A-Za-z0-9][A-Za-z0-9._-]*)", re.IGNORECASE)
 
 
 def default_pi_sessions_dir() -> Path:
@@ -32,19 +36,76 @@ def _norm_dir_key(raw: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
 
 
-def _file_mentions_job(path: Path, job_id: str) -> bool:
-    if not job_id:
-        return False
-    needles = (f"factory/jobs/{job_id}", f".worktrees/{job_id}", job_id)
+@lru_cache(maxsize=2048)
+def _cached_pi_owner_job(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+    known_jobs: frozenset[str] | None,
+) -> str:
+    """Extract the explicit owner job ID from a Pi session's initial user prompt (never toolResult)."""
+    path = Path(path_str)
+    prompts: list[str] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                for n in needles:
-                    if n in line:
-                        return True
+            for idx, line in enumerate(fh):
+                if idx >= 60 or len(prompts) >= 3:
+                    break
+                if '"user"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("type") != "message":
+                    continue
+                msg = entry.get("message")
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    prompts.append(content[:4000])
+                elif isinstance(content, list):
+                    parts = [
+                        p.get("text", "")
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ]
+                    txt = "\n".join(p for p in parts if p.strip())
+                    if txt:
+                        prompts.append(txt[:4000])
+    except OSError:
+        return ""
+
+    combined = "\n".join(prompts)
+    if not combined:
+        return ""
+    for pattern in (_JOB_PATH_RE, _JOB_PHRASE_RE):
+        for m in pattern.finditer(combined):
+            cand = m.group(1).strip().rstrip(".,:;)'\"`")
+            if cand and (known_jobs is None or cand in known_jobs):
+                return cand
+    if known_jobs:
+        for jid in sorted(known_jobs, key=len, reverse=True):
+            if jid in combined:
+                return jid
+    return ""
+
+
+def _pi_session_matches_job(
+    path: Path,
+    job_id: str,
+    *,
+    known_jobs: frozenset[str] | None = None,
+) -> bool:
+    if not job_id:
+        return False
+    try:
+        st = path.stat()
     except OSError:
         return False
-    return False
+    owner = _cached_pi_owner_job(str(path.resolve()), st.st_mtime_ns, st.st_size, known_jobs)
+    return owner == job_id
 
 
 def parse_pi_session(
@@ -156,6 +217,7 @@ def collect_pi_turns(
     worktree: Path | None = None,
     repo_root: Path | None = None,
     job_id: str | None = None,
+    known_jobs: set[str] | frozenset[str] | None = None,
     since_ts: str | None = None,
     until_ts: str | None = None,
     role_override: str | None = None,
@@ -171,6 +233,7 @@ def collect_pi_turns(
 
     since_dt = parse_iso_utc(since_ts)
     min_mtime = (since_dt - dt.timedelta(minutes=5)).timestamp() if since_dt else None
+    kj = frozenset(known_jobs) if known_jobs is not None else None
     results: list[tuple[list[TokenTurn], str, int]] = []
     seen_files: set[Path] = set()
 
@@ -186,7 +249,7 @@ def collect_pi_turns(
                 continue
             if min_mtime is not None and st.st_mtime < min_mtime:
                 continue
-            if require_job_mention and not _file_mentions_job(fpath, job_id or ""):
+            if require_job_mention and not _pi_session_matches_job(fpath, job_id or "", known_jobs=kj):
                 continue
             turns = parse_pi_session(
                 fpath,
