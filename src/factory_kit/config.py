@@ -208,6 +208,36 @@ def get_runtimes_config() -> dict[str, dict[str, Any]]:
     return out
 
 
+def get_machines_config() -> dict[str, dict[str, Any]]:
+    """Return normalized [machines.<id>] remote worker definitions from ~/.factory-kit/config.toml."""
+    cfg = load_global_config()
+    raw = cfg.get("machines")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for m_id, entry in raw.items():
+        key = str(m_id).strip()
+        if not key or not isinstance(entry, dict):
+            continue
+        hc_machine = str(entry.get("hc_machine") or key).strip()
+        v_max = max(1, int(entry.get("verify_max_concurrent") or 2))
+        d_max = max(1, int(entry.get("dispatch_max_workers") or 2))
+        pw = str(entry.get("pytest_workers")).strip() if entry.get("pytest_workers") is not None else None
+        vw = str(entry.get("vitest_workers")).strip() if entry.get("vitest_workers") is not None else None
+        fk_bin = str(entry.get("factory_kit_bin") or "factory-kit").strip() or "factory-kit"
+        out[key] = {
+            "id": key,
+            "hc_machine": hc_machine,
+            "verify_max_concurrent": v_max,
+            "dispatch_max_workers": d_max,
+            "pytest_workers": pw or None,
+            "vitest_workers": vw or None,
+            "fallback_to_local": bool(entry.get("fallback_to_local", False)),
+            "factory_kit_bin": fk_bin,
+        }
+    return out
+
+
 def save_global_config(cfg: dict[str, Any]) -> Path:
     home = get_home_dir()
     home.mkdir(parents=True, exist_ok=True)
@@ -252,6 +282,19 @@ def save_global_config(cfg: dict[str, Any]) -> Path:
                     if ev is not None:
                         lines.append(f"{ek} = {_toml_value(ev)}")
                 lines.append("")
+
+    machines = cfg.get("machines")
+    if isinstance(machines, dict):
+        for m_id, m_cfg in machines.items():
+            if not isinstance(m_cfg, dict) or not m_cfg:
+                continue
+            key_label = m_id if re.match(r"^[A-Za-z0-9_-]+$", str(m_id)) else _toml_quote(str(m_id))
+            lines.append(f"[machines.{key_label}]")
+            for key, val in m_cfg.items():
+                if val is None or key == "id" or isinstance(val, dict):
+                    continue
+                lines.append(f"{key} = {_toml_value(val)}")
+            lines.append("")
 
     for proj in cfg.get("projects", []):
         lines.append("[[projects]]")
@@ -676,6 +719,56 @@ def load_routing_config(root: Path) -> dict[str, Any]:
         "default_profile": default_profile,
         "profiles": profiles,
         "remote_roots": remote_roots,
+    }
+
+
+def load_remote_config(root: Path) -> dict[str, Any]:
+    """Load per-project remote execution settings from factory/config.json."""
+    repo_cfg = load_repo_config(root)
+    raw = repo_cfg.get("remote")
+    routing = load_routing_config(root)
+
+    verify_machine = ""
+    fallback_to_local = False
+    machines: dict[str, dict[str, str]] = {}
+
+    for m_id, r_path in (routing.get("remote_roots") or {}).items():
+        machines[m_id] = {
+            "root_path": r_path,
+            "warm_worktree": ".worktrees/_verify-runner",
+            "factory_kit_bin": "",
+        }
+
+    if isinstance(raw, dict):
+        verify_machine = str(raw.get("verify_machine") or "").strip()
+        fallback_to_local = bool(raw.get("fallback_to_local", False))
+        raw_machines = raw.get("machines")
+        if isinstance(raw_machines, dict):
+            for m_id, entry in raw_machines.items():
+                clean_id = str(m_id).strip()
+                if not clean_id:
+                    continue
+                if isinstance(entry, str) and entry.strip():
+                    machines[clean_id] = {
+                        "root_path": entry.strip(),
+                        "warm_worktree": ".worktrees/_verify-runner",
+                        "factory_kit_bin": "",
+                    }
+                elif isinstance(entry, dict):
+                    rp = str(entry.get("root_path") or "").strip()
+                    wt = str(entry.get("warm_worktree") or ".worktrees/_verify-runner").strip() or ".worktrees/_verify-runner"
+                    fk_bin = str(entry.get("factory_kit_bin") or "").strip()
+                    if rp:
+                        machines[clean_id] = {
+                            "root_path": rp,
+                            "warm_worktree": wt,
+                            "factory_kit_bin": fk_bin,
+                        }
+
+    return {
+        "verify_machine": verify_machine,
+        "fallback_to_local": fallback_to_local,
+        "machines": machines,
     }
 
 

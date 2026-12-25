@@ -454,6 +454,11 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                   <div className="mt-1 font-mono text-sm font-semibold">
                     {job.verify_status ?? '—'} ({formatDuration(job.verify_duration_s)})
                   </div>
+                  {typeof job.verify?.machine === 'string' && job.verify.machine && (
+                    <div className="mt-0.5 font-mono text-[10px] text-indigo-600 dark:text-indigo-400">
+                      @{job.verify.machine}
+                    </div>
+                  )}
                 </div>
                 <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/60">
                   <div className="text-zinc-500">Rounds</div>
@@ -526,7 +531,8 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                                   : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
                             }`}
                           >
-                            R{d.round} {d.role} ({d.runtime}) · {formatDuration(d.duration_s ?? null)}
+                            R{d.round} {d.role} ({d.runtime}
+                            {d.machine ? `@${d.machine}` : ''}) · {formatDuration(d.duration_s ?? null)}
                           </span>
                         ))}
                       </div>

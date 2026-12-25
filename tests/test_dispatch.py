@@ -182,7 +182,7 @@ def test_plan_route_codex_auto_no_daemon_remote_guard_and_fallback(
 
     remote_plan = plan_route(repo, profile="remote-test")
     assert remote_plan["ready"] is False
-    assert any("Phase 1.5" in e for e in remote_plan["errors"])
+    assert any("remote.machines.mac-mini.root_path" in e for e in remote_plan["errors"])
 
     # Fallback to inline when hc is unavailable and fallback_to_inline=True
     _setup_home(

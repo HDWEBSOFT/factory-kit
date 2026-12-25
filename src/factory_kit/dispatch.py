@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -20,24 +21,35 @@ from typing import Any
 
 from factory_kit.adapters.herdr import (
     HerdrError,
+    exec_remote,
     get_terminal,
     kill_terminal,
     notify,
     read_agent_output,
+    read_remote_file,
+    remote_path_exists,
     resolve_herdr_backend,
     send_terminal_text,
     spawn_worker_terminal,
     wait_terminal,
+    write_remote_file,
 )
 from factory_kit.config import (
     detect_project,
     get_dispatch_config,
     get_home_dir,
     get_runtimes_config,
+    load_repo_policy,
     load_routing_config,
     utc_now_iso,
 )
 from factory_kit.ingest import RepoBoardStore, atomic_write_text
+from factory_kit.remote import (
+    check_remote_machine,
+    pull_builder_commits_from_remote,
+    resolve_remote_machine,
+    sync_worktree_to_remote,
+)
 
 VALID_ROLES: tuple[str, ...] = (
     "spec_writer",
@@ -305,9 +317,15 @@ def plan_route(
                     f"Role '{role}' requires herdr-core (`hc`) for runtime '{target}', but `hc` is unavailable or disabled"
                 )
             if machine:
-                role_errors.append(
-                    f"Runtime '{target}' specifies remote machine '{machine}'; remote `--on <machine>` dispatch is scheduled for Phase 1.5"
-                )
+                try:
+                    m_status = check_remote_machine(resolved_root, machine)
+                    if not m_status["online"]:
+                        role_errors.append(
+                            m_status.get("error")
+                            or f"Remote machine '{machine}' for runtime '{target}' is offline"
+                        )
+                except ValueError as exc:
+                    role_errors.append(str(exc))
             elif argv:
                 resolved_bin = _find_local_binary(argv[0])
                 if not resolved_bin:
@@ -653,6 +671,7 @@ def render_dispatch_brief(
     sentinel_path: Path,
     picked_reviewers: list[str] | None = None,
     extra_note: str | None = None,
+    remote_paths: dict[str, str] | None = None,
 ) -> Path:
     """Write a self-contained brief file under JOB/dispatches/ for external CLI agents."""
     norm = normalize_role(role)
@@ -663,29 +682,48 @@ def render_dispatch_brief(
 
     role_body = _load_role_instructions(root, norm)
     branch = str(job.get("branch") or f"factory/{job_id}")
-    wt_str = str(worktree.resolve()) if worktree else str((root / str(job.get("worktree") or f".worktrees/{job_id}")).resolve())
-    round_dir = job_dir / f"round-{max(1, round_num)}"
-    if norm in REVIEW_ROLES:
-        round_dir.mkdir(parents=True, exist_ok=True)
+    if remote_paths:
+        eff_root = remote_paths["root"]
+        eff_job_dir = remote_paths["job_dir"]
+        wt_str = remote_paths["worktree"]
+        eff_config = posixpath.join(eff_root, "factory", "config.json")
+        round_dir_str = posixpath.join(eff_job_dir, f"round-{max(1, round_num)}")
+        eff_target_output = remote_paths["target_output"]
+        eff_sentinel = remote_paths["sentinel_path"]
+        feature_str = posixpath.join(eff_job_dir, "feature.md")
+        spec_notes_str = posixpath.join(eff_job_dir, "spec-notes.md")
+    else:
+        eff_root = str(root)
+        eff_job_dir = str(job_dir)
+        wt_str = str(worktree.resolve()) if worktree else str((root / str(job.get("worktree") or f".worktrees/{job_id}")).resolve())
+        eff_config = str(root / "factory" / "config.json")
+        round_dir = job_dir / f"round-{max(1, round_num)}"
+        if norm in REVIEW_ROLES:
+            round_dir.mkdir(parents=True, exist_ok=True)
+        round_dir_str = str(round_dir)
+        eff_target_output = str(target_output)
+        eff_sentinel = str(sentinel_path)
+        feature_str = str(job_dir / "feature.md")
+        spec_notes_str = str(job_dir / "spec-notes.md")
 
     context_lines = [
         f"# Factory Dispatch Brief — `{job_id}` (`{norm}`, round {round_num})",
         "",
         "## Job Context",
-        f"- **ROOT**: `{root}`",
-        f"- **JOB**: `{job_dir}`",
+        f"- **ROOT**: `{eff_root}`",
+        f"- **JOB**: `{eff_job_dir}`",
         f"- **TITLE**: {job.get('title') or job_id}",
         f"- **BRANCH**: `{branch}`",
         f"- **WORKTREE**: `{wt_str}`",
-        f"- **CONFIG**: `{root / 'factory' / 'config.json'}`",
+        f"- **CONFIG**: `{eff_config}`",
         f"- **ROUND**: `{round_num}`",
     ]
     if norm == "spec_writer":
-        context_lines.append(f"- **FEATURE**: `{job_dir / 'feature.md'}`")
+        context_lines.append(f"- **FEATURE**: `{feature_str}`")
         if (job_dir / "spec-notes.md").exists():
-            context_lines.append(f"- **REVISION NOTES**: `{job_dir / 'spec-notes.md'}`")
+            context_lines.append(f"- **REVISION NOTES**: `{spec_notes_str}`")
     if norm in REVIEW_ROLES:
-        context_lines.append(f"- **ROUND_DIR**: `{round_dir}`")
+        context_lines.append(f"- **ROUND_DIR**: `{round_dir_str}`")
         if picked_reviewers:
             context_lines.append(f"- **Picked reviewers**: {', '.join(picked_reviewers)}")
     if extra_note:
@@ -694,18 +732,18 @@ def render_dispatch_brief(
     completion_lines = [
         "",
         "## Strict Completion Contract",
-        f"1. Write your complete deliverable to `{target_output}` following the exact format required by the role instructions below.",
+        f"1. Write your complete deliverable to `{eff_target_output}` following the exact format required by the role instructions below.",
     ]
     if norm == "builder":
         completion_lines.append(
             f"2. Commit your work on branch `{branch}` inside `{wt_str}` (never push, never merge, never touch `ROOT`)."
         )
         completion_lines.append(
-            f"3. After `{target_output}` is written and committed, write a single line `DONE` to `{sentinel_path}` to signal completion."
+            f"3. After `{eff_target_output}` is written and committed, write a single line `DONE` to `{eff_sentinel}` to signal completion."
         )
     else:
         completion_lines.append(
-            f"2. After `{target_output}` is written and saved, write a single line `DONE` to `{sentinel_path}` to signal completion."
+            f"2. After `{eff_target_output}` is written and saved, write a single line `DONE` to `{eff_sentinel}` to signal completion."
         )
     completion_lines.extend(
         [
@@ -722,6 +760,39 @@ def render_dispatch_brief(
 
     atomic_write_text(brief_path, "\n".join(context_lines + completion_lines))
     return brief_path
+
+
+def _stage_remote_job_context(
+    hc_machine: str,
+    local_job_dir: Path,
+    remote_job_dir: str,
+) -> list[str]:
+    """Copy relevant local job markdown artifacts to the remote staging job folder."""
+    copied: list[str] = []
+    if not local_job_dir.exists():
+        return copied
+    top_files = (
+        "feature.md",
+        "spec.md",
+        "spec-notes.md",
+        "build.md",
+        "verify.md",
+        "human-note.md",
+        "decision.md",
+    )
+    for fname in top_files:
+        p = local_job_dir / fname
+        if p.exists() and p.is_file():
+            write_remote_file(hc_machine, posixpath.join(remote_job_dir, fname), p.read_text(encoding="utf-8", errors="replace"))
+            copied.append(fname)
+    for rdir in sorted(local_job_dir.glob("round-*")):
+        if not rdir.is_dir():
+            continue
+        for md in sorted(rdir.glob("*.md")):
+            rel = f"{rdir.name}/{md.name}"
+            write_remote_file(hc_machine, posixpath.join(remote_job_dir, rel), md.read_text(encoding="utf-8", errors="replace"))
+            copied.append(rel)
+    return copied
 
 
 def _record_dispatch_history(
@@ -822,19 +893,6 @@ def dispatch_role(
     sentinel_path = dispatches_dir / f"r{eff_round}-{norm_role}.done"
     log_path = dispatches_dir / f"r{eff_round}-{norm_role}.log"
 
-    brief_path = render_dispatch_brief(
-        root=resolved_root,
-        job_id=job_id,
-        job=job,
-        role=norm_role,
-        round_num=eff_round,
-        worktree=wt_path if norm_role != "spec_writer" else None,
-        target_output=target_output,
-        sentinel_path=sentinel_path,
-        picked_reviewers=picked_reviewers,
-        extra_note=extra_note,
-    )
-
     dispatch_cfg = get_dispatch_config()
     eff_timeout = int(
         timeout_s
@@ -854,9 +912,61 @@ def dispatch_role(
     argv = list(role_plan["argv"])
     machine = str(role_plan.get("machine") or "") or None
     slug_safe = re.sub(r"[^a-z0-9-]+", "-", f"fk-{job_id}-{norm_role}-r{eff_round}".lower()).strip("-")[:48]
+
+    remote_machine_info: dict[str, Any] | None = None
+    hc_machine: str | None = None
+    remote_stage: str | None = None
+    remote_job_dir: str | None = None
+    remote_brief_path: str | None = None
+    remote_target_output: str | None = None
+    remote_sentinel_path: str | None = None
+    remote_wt: str | None = None
+    remote_paths_map: dict[str, str] | None = None
+
+    if machine:
+        remote_machine_info = resolve_remote_machine(resolved_root, machine)
+        hc_machine = remote_machine_info["hc_machine"]
+        tok = secrets.token_hex(5)
+        remote_stage = f"/tmp/fk-dispatch-{store.project_name}-{job_id}-r{eff_round}-{norm_role}-{tok}"
+        remote_job_dir = posixpath.join(remote_stage, "job")
+        rel_out = target_output.relative_to(job_dir).as_posix()
+        remote_target_output = posixpath.join(remote_job_dir, rel_out)
+        remote_sentinel_path = posixpath.join(remote_stage, f"r{eff_round}-{norm_role}.done")
+        remote_brief_path = posixpath.join(remote_stage, f"r{eff_round}-{norm_role}.brief.md")
+        wt_rel = f".worktrees/fk-dispatch-{job_id}" if norm_role == "builder" else remote_machine_info["warm_worktree"]
+        remote_wt = (
+            wt_rel
+            if wt_rel.startswith("/")
+            else posixpath.normpath(posixpath.join(remote_machine_info["root_path"], wt_rel))
+        )
+        remote_paths_map = {
+            "root": remote_machine_info["root_path"],
+            "job_dir": remote_job_dir,
+            "worktree": remote_wt,
+            "target_output": remote_target_output,
+            "sentinel_path": remote_sentinel_path,
+        }
+
+    brief_path = render_dispatch_brief(
+        root=resolved_root,
+        job_id=job_id,
+        job=job,
+        role=norm_role,
+        round_num=eff_round,
+        worktree=wt_path if norm_role != "spec_writer" else None,
+        target_output=target_output,
+        sentinel_path=sentinel_path,
+        picked_reviewers=picked_reviewers,
+        extra_note=extra_note,
+        remote_paths=remote_paths_map,
+    )
+
+    trigger_brief = remote_brief_path or str(brief_path)
+    trigger_out = remote_target_output or str(target_output)
+    trigger_sentinel = remote_sentinel_path or str(sentinel_path)
     trigger_prompt = (
-        f"Read and execute {brief_path}. "
-        f"Write the deliverable to {target_output} and write DONE to {sentinel_path} when finished."
+        f"Read and execute {trigger_brief}. "
+        f"Write the deliverable to {trigger_out} and write DONE to {trigger_sentinel} when finished."
     )
 
     if dry_run:
@@ -870,10 +980,12 @@ def dispatch_role(
             "profile": plan["profile"],
             "runtime": runtime_id,
             "kind": role_plan["kind"],
+            "machine": machine,
             "argv": argv,
-            "cwd": str(cwd),
+            "cwd": str(remote_wt if machine else cwd),
             "terminal_name": slug_safe,
             "brief_path": str(brief_path),
+            "remote_brief_path": remote_brief_path,
             "target_output": str(target_output),
             "sentinel_path": str(sentinel_path),
             "trigger_prompt": trigger_prompt,
@@ -897,10 +1009,34 @@ def dispatch_role(
     final_error: str | None = None
     blocked_notified = False
     slot_used: int | None = None
+    commits_pulled: int | None = None
 
     with acquire_dispatch_slot(store.project_name, job_id, norm_role, runtime_id) as slot:
         slot_used = slot
         try:
+            spawn_cwd: Path | str = cwd
+            if machine and remote_machine_info and hc_machine and remote_stage and remote_job_dir and remote_brief_path:
+                policy = load_repo_policy(resolved_root)
+                base_ref = policy["base_branch"]
+                sync_src = resolved_root if norm_role == "spec_writer" else wt_path
+                wt_rel = (
+                    f".worktrees/fk-dispatch-{job_id}"
+                    if norm_role == "builder"
+                    else remote_machine_info["warm_worktree"]
+                )
+                branch_for_sync = str(job.get("branch") or f"factory/{job_id}") if norm_role == "builder" else None
+                sync_res = sync_worktree_to_remote(
+                    remote_machine_info,
+                    sync_src,
+                    base_ref,
+                    worktree_rel=wt_rel,
+                    branch_name=branch_for_sync,
+                )
+                remote_wt = sync_res["remote_worktree"]
+                spawn_cwd = remote_wt
+                _stage_remote_job_context(hc_machine, job_dir, remote_job_dir)
+                write_remote_file(hc_machine, remote_brief_path, brief_path.read_text(encoding="utf-8"))
+
             labels = {
                 "factory_project": store.project_name,
                 "factory_job": job_id,
@@ -908,11 +1044,13 @@ def dispatch_role(
                 "factory_runtime": runtime_id,
                 "factory_round": f"R{eff_round}",
             }
+            if machine:
+                labels["factory_machine"] = machine
             spawned = spawn_worker_terminal(
                 name=slug_safe,
-                cwd=cwd,
+                cwd=spawn_cwd,
                 argv=argv,
-                machine=machine,
+                machine=hc_machine,
                 labels=labels,
                 show_tab=eff_show_tab,
             )
@@ -962,24 +1100,62 @@ def dispatch_role(
                     t_state = str(wait_res.get("state") or "live").lower()
                     t_status = str(wait_res.get("status") or "").lower()
 
-                sentinel_done = sentinel_path.exists()
-                cur_sha = _file_sha256(target_output)
-                output_valid, valid_detail = validate_role_output(norm_role, target_output)
-                output_updated = bool(output_valid and cur_sha is not None and (prev_output_sha is None or cur_sha != prev_output_sha))
+                if machine and hc_machine and remote_sentinel_path and remote_target_output:
+                    sentinel_done = remote_path_exists(hc_machine, remote_sentinel_path, timeout=10.0)
+                    should_pull = sentinel_done or t_status in ("idle", "done") or t_state == "finished"
+                    output_valid = False
+                    valid_detail = f"Waiting for remote {target_output.name}"
+                    if should_pull and remote_path_exists(hc_machine, remote_target_output, timeout=10.0):
+                        try:
+                            remote_content = read_remote_file(hc_machine, remote_target_output, timeout=30.0)
+                            target_output.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write_text(target_output, remote_content)
+                            output_valid, valid_detail = validate_role_output(norm_role, target_output)
+                        except HerdrError as exc:
+                            valid_detail = str(exc)
 
-                if sentinel_done and output_valid:
-                    final_status = "completed"
-                    break
-
-                if output_updated and (t_status in ("idle", "done") or t_state == "finished"):
-                    if norm_role == "builder":
-                        new_head = _git_head_sha(wt_path)
-                        if prev_head_sha is None or new_head != prev_head_sha:
+                    cur_sha = _file_sha256(target_output)
+                    output_updated = bool(
+                        output_valid and cur_sha is not None and (prev_output_sha is None or cur_sha != prev_output_sha)
+                    )
+                    if (sentinel_done and output_valid) or (
+                        output_updated and (t_status in ("idle", "done") or t_state == "finished")
+                    ):
+                        if norm_role == "builder" and remote_machine_info and remote_wt and prev_head_sha:
+                            pull_res = pull_builder_commits_from_remote(
+                                remote_machine_info,
+                                remote_wt,
+                                wt_path,
+                                prev_head_sha,
+                            )
+                            commits_pulled = int(pull_res["commits_pulled"])
+                            if commits_pulled > 0 or sentinel_done:
+                                final_status = "completed"
+                                break
+                        else:
                             final_status = "completed"
                             break
-                    else:
+                else:
+                    sentinel_done = sentinel_path.exists()
+                    cur_sha = _file_sha256(target_output)
+                    output_valid, valid_detail = validate_role_output(norm_role, target_output)
+                    output_updated = bool(
+                        output_valid and cur_sha is not None and (prev_output_sha is None or cur_sha != prev_output_sha)
+                    )
+
+                    if sentinel_done and output_valid:
                         final_status = "completed"
                         break
+
+                    if output_updated and (t_status in ("idle", "done") or t_state == "finished"):
+                        if norm_role == "builder":
+                            new_head = _git_head_sha(wt_path)
+                            if prev_head_sha is None or new_head != prev_head_sha:
+                                final_status = "completed"
+                                break
+                        else:
+                            final_status = "completed"
+                            break
 
                 if t_status == "blocked":
                     if not blocked_notified:
@@ -996,6 +1172,7 @@ def dispatch_role(
                                 "role": norm_role,
                                 "round": eff_round,
                                 "runtime": runtime_id,
+                                "machine": machine,
                                 "pane_id": terminal_addr,
                             },
                             runtime=runtime_id,
@@ -1027,6 +1204,8 @@ def dispatch_role(
                     saved_log = _save_terminal_log(terminal_addr, log_path)
                 if close_pane:
                     kill_terminal(terminal_addr, remove=True, best_effort=True)
+            if machine and hc_machine and remote_stage:
+                exec_remote(hc_machine, ["rm", "-rf", remote_stage], timeout=15.0)
 
     duration_s = max(0, int(round(time.monotonic() - started_mono)))
     entry: dict[str, Any] = {
@@ -1034,6 +1213,7 @@ def dispatch_role(
         "round": eff_round,
         "runtime": runtime_id,
         "kind": role_plan["kind"],
+        "machine": machine,
         "profile": plan["profile"],
         "status": final_status,
         "pane_id": terminal_addr,
@@ -1044,6 +1224,8 @@ def dispatch_role(
         "finished_at": utc_now_iso(),
         "output_path": str(target_output),
     }
+    if commits_pulled is not None:
+        entry["commits_pulled"] = commits_pulled
     if final_error:
         entry["error"] = final_error
 
@@ -1063,6 +1245,7 @@ def dispatch_role(
         "profile": plan["profile"],
         "runtime": runtime_id,
         "kind": role_plan["kind"],
+        "machine": machine,
         "status": final_status,
         "pane_id": terminal_addr,
         "pane_closed": bool(close_pane and terminal_addr),
@@ -1071,6 +1254,8 @@ def dispatch_role(
         "output_path": str(target_output),
         "sentinel_path": str(sentinel_path),
     }
+    if commits_pulled is not None:
+        result["commits_pulled"] = commits_pulled
     if final_status == "completed" and norm_role in REVIEW_ROLES:
         first_line = target_output.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
         result["verdict_line"] = first_line

@@ -33,6 +33,7 @@ from factory_kit.config import (
     get_herdr_config,
     get_home_dir,
     get_server_config,
+    load_remote_config,
     load_repo_policy,
     register_project_in_config,
     utc_now_iso,
@@ -61,6 +62,12 @@ from factory_kit.ingest import (
     ingest_all,
     ingest_project,
     sync_projects_from_config,
+)
+from factory_kit.remote import (
+    RemoteExecutionError,
+    check_remote_machine,
+    inspect_all_machines,
+    run_remote_verify,
 )
 from factory_kit.search import search_artifacts
 from factory_kit.tracker_sync import (
@@ -1087,8 +1094,10 @@ def _execute_verify(args: argparse.Namespace, root: Path, worktree: Path) -> int
     local_cli = root / "factory" / "cli.py"
     policy = load_repo_policy(root)
     verify_cfg = policy.get("verify") or {}
+    standalone_out = Path(args.standalone_out).expanduser().resolve() if getattr(args, "standalone_out", None) else None
+    allow_uncapped = bool(getattr(args, "uncapped_workers", False))
 
-    if local_cli.exists():
+    if local_cli.exists() and standalone_out is None:
         cmd = [sys.executable, str(local_cli), "--root", str(root), "verify", args.job_id, "--worktree", str(worktree)]
         if args.base:
             cmd.extend(["--base", args.base])
@@ -1118,6 +1127,8 @@ def _execute_verify(args: argparse.Namespace, root: Path, worktree: Path) -> int
             vitest_workers=args.vitest_workers,
             timeout=int(args.timeout or verify_cfg.get("timeout") or 900),
             project_slug=detect_project(root)["slug"],
+            standalone_out=standalone_out,
+            allow_uncapped_workers=allow_uncapped,
         )
         print(json.dumps(out))
         return 0 if out["status"] == "PASS" else 1
@@ -1136,6 +1147,8 @@ def _execute_verify(args: argparse.Namespace, root: Path, worktree: Path) -> int
             vitest_workers=args.vitest_workers,
             timeout=int(args.timeout or verify_cfg.get("timeout") or 900),
             project_slug=detect_project(root)["slug"],
+            standalone_out=standalone_out,
+            allow_uncapped_workers=allow_uncapped,
         )
         print(json.dumps(out))
         return 0 if out["status"] == "PASS" else 1
@@ -1143,8 +1156,9 @@ def _execute_verify(args: argparse.Namespace, root: Path, worktree: Path) -> int
     commands = list(verify_cfg.get("commands") or [])
     base = args.base or policy["base_branch"]
     store = RepoBoardStore(root, project_slug=detect_project(root)["slug"])
-    store.get_job(args.job_id)
-    job_dir = store.factory_dir / "jobs" / args.job_id
+    if standalone_out is None:
+        store.get_job(args.job_id)
+    job_dir = standalone_out if standalone_out is not None else (store.factory_dir / "jobs" / args.job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
     verify_md = job_dir / "verify.md"
     verify_log = job_dir / "verify.log"
@@ -1185,9 +1199,12 @@ def _execute_verify(args: argparse.Namespace, root: Path, worktree: Path) -> int
         "errors": res.get("errors", []),
         "duration_seconds": res.get("duration_seconds", 0),
     }
-    store.update_job(args.job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
-    store.emit_event(args.job_id, "verify.completed", summary)
-    sync_repo_to_db(store.root)
+    if standalone_out is not None:
+        atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+    else:
+        store.update_job(args.job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+        store.emit_event(args.job_id, "verify.completed", summary)
+        sync_repo_to_db(store.root)
     print(json.dumps({"job_id": args.job_id, **summary, "verify_file": str(verify_md)}))
     return 0 if res["status"] == "PASS" else 1
 
@@ -1209,7 +1226,55 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 stage_label="verify(queued)",
             )
 
-    if getattr(args, "no_queue", False):
+    remote_cfg = load_remote_config(root)
+    force_local = bool(getattr(args, "local", False) or getattr(args, "standalone_out", None))
+    target_machine = "" if force_local else str(getattr(args, "machine", None) or remote_cfg.get("verify_machine") or "").strip()
+
+    if target_machine:
+        m_status = check_remote_machine(root, target_machine)
+        if not m_status["online"]:
+            if m_status.get("fallback_to_local"):
+                print(
+                    f"[verify-remote] Machine '{target_machine}' unavailable ({m_status.get('error')}); falling back to local verify.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                target_machine = ""
+            else:
+                raise RemoteExecutionError(
+                    m_status.get("error") or f"Remote verify machine '{target_machine}' is offline (pass --local to run locally)"
+                )
+
+    if target_machine:
+        if pane_id:
+            report_job_metadata(
+                pane_id,
+                project_slug=project_slug,
+                job_id=args.job_id,
+                stage="verify",
+                stage_label=f"verify@{target_machine}",
+            )
+        comps_override = [c.strip() for c in args.components.split(",") if c.strip()] if args.components else None
+        p_workers = args.pytest_workers if args.pytest_workers is not None else ("0" if args.no_xdist else None)
+        out = run_remote_verify(
+            root=root,
+            job_id=args.job_id,
+            worktree=worktree,
+            machine_id=target_machine,
+            base_override=args.base,
+            no_baseline=bool(args.no_baseline),
+            components_override=comps_override,
+            pytest_workers=p_workers,
+            vitest_workers=args.vitest_workers,
+            timeout=args.timeout,
+            no_queue=bool(getattr(args, "no_queue", False)),
+            keep_pane=bool(getattr(args, "keep_pane", False)),
+            project_slug=project_slug,
+            on_queue_wait=_on_queue_wait,
+        )
+        print(json.dumps(out))
+        rc = 0 if out.get("status") == "PASS" else 1
+    elif getattr(args, "no_queue", False):
         if pane_id:
             report_job_metadata(pane_id, project_slug=project_slug, job_id=args.job_id, stage="verify")
         rc = _execute_verify(args, root, worktree)
@@ -1234,6 +1299,29 @@ def cmd_verify(args: argparse.Namespace) -> int:
             sound="request",
         )
     return rc
+
+
+def cmd_machines(args: argparse.Namespace) -> int:
+    root: Path | None = None
+    try:
+        root = _resolve_repo_for_cli(args.root, args.project)
+    except Exception:
+        root = None
+    out = inspect_all_machines(root)
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    if not out["machines"]:
+        print("No remote machines configured in ~/.factory-kit/config.toml, factory/config.json, or `hc machine ls`.")
+        return 0
+    if out["project_verify_machine"]:
+        print(f"Project default verify machine: {out['project_verify_machine']}")
+    for m in out["machines"]:
+        state = "online" if m["online"] else m["status"]
+        rp = f" | root={m['project_root_path']}" if m.get("project_root_path") else ""
+        pw = f" | pytest={m['pytest_workers']}" if m.get("pytest_workers") else ""
+        print(f"  - {m['id']} (hc={m['hc_machine']}): {state}{pw}{rp}")
+    return 0
 
 
 def cmd_check_evidence_ready(args: argparse.Namespace) -> int:
@@ -1550,7 +1638,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_la.add_argument("--url")
     p_tr_la.add_argument("--project")
 
-    p_vf = sub.add_parser("verify", help="Run full verification suite for a job")
+    p_vf = sub.add_parser("verify", help="Run full verification suite for a job (locally or on a remote hc machine)")
     p_vf.add_argument("job_id")
     p_vf.add_argument("--worktree", required=True)
     p_vf.add_argument("--project")
@@ -1562,6 +1650,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--no-xdist", action="store_true", help="Disable pytest-xdist (-n 0)")
     p_vf.add_argument("--vitest-workers", help="Pass vitest --maxWorkers")
     p_vf.add_argument("--no-queue", action="store_true", help="Bypass cross-repo Global Verify Queue")
+    p_vf.add_argument("--machine", help="Run verification on a configured remote `hc` machine")
+    p_vf.add_argument("--local", action="store_true", help="Force local verification even if remote.verify_machine is set")
+    p_vf.add_argument("--keep-pane", action="store_true", help="Keep remote verify hc terminal alive after completion")
+    p_vf.add_argument("--standalone-out", help="Internal: write verify.md/log/summary into a standalone dir without board.json mutation")
+    p_vf.add_argument("--uncapped-workers", action="store_true", help="Internal: honor remote machine worker overrides")
+
+    p_mc = sub.add_parser("machines", help="Inspect configured remote machines and live `hc machine ls` status")
+    p_mc.add_argument("--project")
+    p_mc.add_argument("--json", action="store_true")
 
     p_ce = sub.add_parser("check-evidence-ready", help="Check whether valid Playwright storageState exists")
     p_ce.add_argument("--project")
@@ -1632,6 +1729,7 @@ DISPATCH = {
     "tracker": cmd_tracker,
     "search": cmd_search,
     "verify": cmd_verify,
+    "machines": cmd_machines,
     "check-evidence-ready": cmd_check_evidence_ready,
     "lock-acquire": cmd_lock_acquire,
     "lock-record-pids": cmd_lock_record_pids,

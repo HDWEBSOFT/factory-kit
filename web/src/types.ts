@@ -19,6 +19,7 @@ export interface JobDispatchEntry {
   round: number;
   runtime: string;
   kind?: string;
+  machine?: string | null;
   profile?: string;
   status: string;
   pane_id?: string | null;
@@ -26,6 +27,7 @@ export interface JobDispatchEntry {
   duration_s?: number;
   started_at?: string;
   finished_at?: string;
+  commits_pulled?: number;
   error?: string;
 }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -13,11 +14,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from factory_kit.config import get_home_dir, get_verify_queue_config, utc_now_iso
+from factory_kit.config import get_home_dir, get_machines_config, get_verify_queue_config, utc_now_iso
 
 
-def get_verify_slots_dir() -> Path:
-    return get_home_dir() / "verify-slots"
+def get_verify_slots_dir(machine: str | None = None) -> Path:
+    base = get_home_dir() / "verify-slots"
+    if machine:
+        safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(machine).strip()).strip("-") or "remote"
+        return base / f"machine-{safe}"
+    return base
 
 
 def _pid_alive(pid: int) -> bool:
@@ -68,25 +73,31 @@ def _mutate_state(slots_dir: Path, fn: Callable[[dict[str, Any]], dict[str, Any]
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def get_verify_queue_state() -> dict[str, Any]:
+def get_verify_queue_state(machine: str | None = None) -> dict[str, Any]:
+    max_concurrent = 1
     try:
-        cfg = get_verify_queue_config()
+        if machine:
+            m_cfg = get_machines_config().get(machine) or {}
+            max_concurrent = max(1, int(m_cfg.get("verify_max_concurrent") or 2))
+        else:
+            cfg = get_verify_queue_config()
+            max_concurrent = max(1, int(cfg.get("max_concurrent") or 1))
     except Exception:
-        cfg = {}
-    max_concurrent = max(1, int(cfg.get("max_concurrent") or 1))
-    slots_dir = get_verify_slots_dir()
+        max_concurrent = 2 if machine else 1
+    slots_dir = get_verify_slots_dir(machine=machine)
     state_path = slots_dir / "state.json"
     try:
         if not state_path.exists():
-            return {"max_concurrent": max_concurrent, "active": [], "queued": []}
+            return {"machine": machine, "max_concurrent": max_concurrent, "active": [], "queued": []}
         data = _read_state_unlocked(state_path)
         return {
+            "machine": machine,
             "max_concurrent": max_concurrent,
             "active": data["active"],
             "queued": data["queued"],
         }
     except OSError:
-        return {"max_concurrent": max_concurrent, "active": [], "queued": []}
+        return {"machine": machine, "max_concurrent": max_concurrent, "active": [], "queued": []}
 
 
 @contextmanager
@@ -95,11 +106,12 @@ def acquire_verify_slot(
     job_id: str,
     worktree: Path | str,
     *,
+    machine: str | None = None,
     max_concurrent: int | None = None,
     poll_ms: int | None = None,
     on_wait: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> Iterator[int | None]:
-    """Acquire one of N global verify slots across all repos using fcntl.flock.
+    """Acquire one of N global verify slots (isolated per machine) using fcntl.flock.
 
     Falls back cleanly (yielding None) if ~/.factory-kit/verify-slots is not writable
     in a restricted sandbox environment.
@@ -109,11 +121,16 @@ def acquire_verify_slot(
             return max(1, int(max_concurrent)), max(0.05, int(poll_ms) / 1000.0)
         try:
             cfg = get_verify_queue_config()
+            if machine:
+                m_cfg = get_machines_config().get(machine) or {}
+                default_slots = int(m_cfg.get("verify_max_concurrent") or 2)
+            else:
+                default_slots = int(cfg.get("max_concurrent") or 1)
         except Exception:
             return prev_slots, prev_poll_s
         resolved_slots = max(
             1,
-            int(max_concurrent if max_concurrent is not None else (cfg.get("max_concurrent") or 1)),
+            int(max_concurrent if max_concurrent is not None else default_slots),
         )
         resolved_poll_s = max(
             0.05,
@@ -122,7 +139,7 @@ def acquire_verify_slot(
         return resolved_slots, resolved_poll_s
 
     slots_count, poll_s = _resolve_limits()
-    slots_dir = get_verify_slots_dir()
+    slots_dir = get_verify_slots_dir(machine=machine)
     token = secrets.token_hex(6)
     pid = os.getpid()
     queued_at = utc_now_iso()
@@ -184,10 +201,11 @@ def acquire_verify_slot(
             now_m = time.monotonic()
             if now_m - last_log_ts >= 15.0:
                 last_log_ts = now_m
-                st = get_verify_queue_state()
+                st = get_verify_queue_state(machine=machine)
                 holders = ", ".join(f"{e.get('project')}/{e.get('job_id')}" for e in st["active"]) or "another verify"
+                target_label = f"remote '{machine}'" if machine else "global"
                 print(
-                    f"[verify-queue] Waiting for global verify slot (max={slots_count}, active: {holders})",
+                    f"[verify-queue] Waiting for {target_label} verify slot (max={slots_count}, active: {holders})",
                     file=sys.stderr,
                     flush=True,
                 )

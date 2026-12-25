@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -142,10 +143,16 @@ def current_herdr_context() -> dict[str, Any] | None:
     return None
 
 
-def _run_cmd(cmd: list[str], *, timeout: float = 4.0) -> subprocess.CompletedProcess[str]:
+def _run_cmd(
+    cmd: list[str],
+    *,
+    timeout: float = 4.0,
+    stdin_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             cmd,
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -162,6 +169,7 @@ def _run_herdr(
     *,
     timeout: float = 4.0,
     session_override: str | None = None,
+    stdin_text: str | None = None,
 ) -> tuple[str, subprocess.CompletedProcess[str]]:
     backend = resolve_herdr_backend()
     if not backend:
@@ -174,7 +182,7 @@ def _run_herdr(
         if session:
             cmd.extend(["--session", session])
     cmd.extend(args)
-    return kind, _run_cmd(cmd, timeout=timeout)
+    return kind, _run_cmd(cmd, timeout=timeout, stdin_text=stdin_text)
 
 
 def _parse_json_output(raw: str) -> Any:
@@ -1041,3 +1049,179 @@ def kill_terminal(target: str, *, remove: bool = True, best_effort: bool = True,
     if errors and not best_effort:
         raise HerdrError("; ".join(errors), code="hc_cleanup_error", status_code=502)
     return {"ok": not errors, "address": target, "killed": killed, "removed": removed, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5: Remote machine transport helpers (`hc machine`, `hc exec`, `hc file`)
+# ---------------------------------------------------------------------------
+
+
+def list_machines(*, timeout: float = 5.0) -> list[dict[str, Any]]:
+    """Return configured remote machines from `hc machine ls`."""
+    _require_hc_backend()
+    _k, proc = _run_herdr(["machine", "ls"], timeout=timeout)
+    if proc.returncode != 0:
+        code, msg = _extract_error_message(proc)
+        raise HerdrError(msg, code=code, status_code=502)
+    parsed = _parse_json_output(proc.stdout)
+    raw_items: list[Any] = []
+    if isinstance(parsed, list):
+        raw_items = parsed
+    elif isinstance(parsed, dict):
+        for key in ("machines", "items", "result"):
+            cand = parsed.get(key)
+            if isinstance(cand, list):
+                raw_items = cand
+                break
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("id") or "").strip()
+        if not name:
+            continue
+        status = str(item.get("status") or item.get("state") or "unknown").strip().lower()
+        online = status in ("connected", "online", "ready", "ok", "live", "up") or bool(item.get("connected", False))
+        if status in ("needs_login", "disconnected", "offline", "error", "failed", "down"):
+            online = False
+        out.append(
+            {
+                "name": name,
+                "status": status,
+                "online": online,
+                "keeps_running_after_logout": item.get("keeps_running_after_logout"),
+                "raw": item,
+            }
+        )
+    return out
+
+
+def get_machine_status(machine: str, *, timeout: float = 5.0) -> dict[str, Any]:
+    """Check whether a named remote machine is configured in `hc` and currently online."""
+    machines = list_machines(timeout=timeout)
+    for item in machines:
+        if item["name"] == machine:
+            return {
+                "name": machine,
+                "configured": True,
+                "online": bool(item["online"]),
+                "status": item["status"],
+                "raw": item["raw"],
+            }
+    return {
+        "name": machine,
+        "configured": False,
+        "online": False,
+        "status": "not_configured",
+        "raw": None,
+    }
+
+
+def exec_remote(
+    machine: str,
+    cmd: list[str] | str,
+    *,
+    cwd: str | None = None,
+    stdin_text: str | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Run a short bounded command on a remote machine via `hc exec --on <machine>`."""
+    _require_hc_backend()
+    clamped_timeout = max(5, min(600, int(timeout)))
+    args = ["exec", "--on", machine, "--timeout", str(clamped_timeout)]
+    if cwd:
+        args.extend(["--cwd", str(cwd)])
+    if stdin_text is not None:
+        args.append("-i")
+    args.append("--")
+    if isinstance(cmd, str):
+        args.extend(["sh", "-c", cmd])
+    else:
+        args.extend([str(part) for part in cmd])
+
+    _k, proc = _run_herdr(args, timeout=float(clamped_timeout) + 15.0, stdin_text=stdin_text)
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+    }
+
+
+def write_remote_file(machine: str, remote_path: str, content: str, *, timeout: float = 20.0) -> None:
+    """Write a UTF-8 text file on a remote machine via `hc file write --on <machine>`."""
+    _require_hc_backend()
+    _k, proc = _run_herdr(
+        ["file", "write", "--on", machine, str(remote_path)],
+        timeout=timeout,
+        stdin_text=content,
+    )
+    if proc.returncode != 0:
+        code, msg = _extract_error_message(proc)
+        raise HerdrError(f"hc file write failed for {machine}:{remote_path}: {msg}", code=code, status_code=502)
+
+
+def read_remote_file(machine: str, remote_path: str, *, timeout: float = 20.0) -> str:
+    """Read a UTF-8 text file from a remote machine via `hc file read --on <machine>`."""
+    _require_hc_backend()
+    _k, proc = _run_herdr(
+        ["file", "read", "--on", machine, str(remote_path)],
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        code, msg = _extract_error_message(proc)
+        status = 404 if proc.returncode == 3 or "not_found" in code or "not found" in msg.lower() else 502
+        raise HerdrError(f"hc file read failed for {machine}:{remote_path}: {msg}", code=code, status_code=status)
+    return proc.stdout
+
+
+def write_remote_bytes(machine: str, remote_path: str, data: bytes, *, timeout: float = 60.0) -> None:
+    """Binary-safe remote file write over `hc exec -i` using base64 + Python 3."""
+    b64 = base64.b64encode(data).decode("ascii")
+    py_script = (
+        "import base64, pathlib, sys; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "p.write_bytes(base64.b64decode(sys.stdin.read()))"
+    )
+    res = exec_remote(
+        machine,
+        ["python3", "-c", py_script, str(remote_path)],
+        stdin_text=b64,
+        timeout=timeout,
+    )
+    if not res["ok"]:
+        raise HerdrError(
+            f"Remote binary write failed for {machine}:{remote_path}: {res['stderr'].strip() or res['stdout'].strip()}",
+            code="remote_write_failed",
+            status_code=502,
+        )
+
+
+def read_remote_bytes(machine: str, remote_path: str, *, timeout: float = 60.0) -> bytes:
+    """Binary-safe remote file read over `hc exec` using base64 + Python 3."""
+    py_script = (
+        "import base64, pathlib, sys; "
+        "sys.stdout.write(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode('ascii'))"
+    )
+    res = exec_remote(
+        machine,
+        ["python3", "-c", py_script, str(remote_path)],
+        timeout=timeout,
+    )
+    if not res["ok"]:
+        raise HerdrError(
+            f"Remote binary read failed for {machine}:{remote_path}: {res['stderr'].strip() or res['stdout'].strip()}",
+            code="remote_read_failed",
+            status_code=502,
+        )
+    try:
+        return base64.b64decode(res["stdout"].strip())
+    except Exception as exc:
+        raise HerdrError(f"Invalid base64 payload from {machine}:{remote_path}: {exc}", code="remote_decode_failed") from exc
+
+
+def remote_path_exists(machine: str, remote_path: str, *, timeout: float = 10.0) -> bool:
+    """Check whether a file exists on a remote machine."""
+    res = exec_remote(machine, ["test", "-e", str(remote_path)], timeout=timeout)
+    return bool(res["ok"])

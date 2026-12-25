@@ -563,11 +563,14 @@ def run_dotnet_verify(
     vitest_workers: str | None = None,
     timeout: int = 900,
     project_slug: str | None = None,
+    standalone_out: Path | None = None,
+    allow_uncapped_workers: bool = False,
 ) -> dict[str, Any]:
     from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
 
     store = RepoBoardStore(root, project_slug=project_slug or root.name)
-    store.get_job(job_id)
+    if standalone_out is None:
+        store.get_job(job_id)
     policy = load_repo_policy(store.root, stack_hint="dotnet")
     verify_cfg = policy.get("verify") or {}
     base = base_override or policy["base_branch"]
@@ -581,11 +584,14 @@ def run_dotnet_verify(
 
     frontend_dir = str(verify_cfg.get("frontend_dir") or "").strip("/")
     frontend_commands = [str(c).strip() for c in (verify_cfg.get("frontend_commands") or []) if str(c).strip()]
-    eff_vitest_workers, _vitest_clamped = _resolve_capped_workers(
-        vitest_workers,
-        verify_cfg.get("vitest_workers"),
-        default="50%",
-    )
+    if allow_uncapped_workers and vitest_workers is not None:
+        eff_vitest_workers, _vitest_clamped = str(vitest_workers).strip() or "50%", False
+    else:
+        eff_vitest_workers, _vitest_clamped = _resolve_capped_workers(
+            vitest_workers,
+            verify_cfg.get("vitest_workers"),
+            default="50%",
+        )
 
     wt = worktree.expanduser().resolve()
     kf_path = store.factory_dir / "known-failures.txt"
@@ -595,7 +601,7 @@ def run_dotnet_verify(
     changed = git_diff_files(wt, f"{base}...HEAD")
     docs_only = len(changed) > 0 and all(f.endswith(".md") or f.startswith("docs/") for f in changed)
 
-    job_dir = store.factory_dir / "jobs" / job_id
+    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
     verify_path = job_dir / "verify.md"
     verify_log = job_dir / "verify.log"
@@ -615,9 +621,12 @@ def run_dotnet_verify(
             "errors": [],
             "duration_seconds": elapsed,
         }
-        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
-        store.emit_event(job_id, "verify.completed", summary)
-        sync_repo_to_db(store.root)
+        if standalone_out is not None:
+            atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+        else:
+            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+            store.emit_event(job_id, "verify.completed", summary)
+            sync_repo_to_db(store.root)
         return {"job_id": job_id, **summary, "verify_file": str(verify_path)}
 
     fe_prefix = f"{frontend_dir}/" if frontend_dir else ""
@@ -868,9 +877,12 @@ def run_dotnet_verify(
         "errors": errors,
         "duration_seconds": elapsed,
     }
-    store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
-    store.emit_event(job_id, "verify.completed", summary)
-    sync_repo_to_db(store.root)
+    if standalone_out is not None:
+        atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+    else:
+        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+        store.emit_event(job_id, "verify.completed", summary)
+        sync_repo_to_db(store.root)
     return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
 
 
@@ -1259,25 +1271,34 @@ def run_python_ts_verify(
     vitest_workers: str | None = None,
     timeout: int = 900,
     project_slug: str | None = None,
+    standalone_out: Path | None = None,
+    allow_uncapped_workers: bool = False,
 ) -> dict[str, Any]:
     from factory_kit.workflow import git_diff_files, git_output, load_known_entries, sync_repo_to_db
 
     store = RepoBoardStore(root, project_slug=project_slug or root.name)
-    store.get_job(job_id)
+    if standalone_out is None:
+        store.get_job(job_id)
     policy = load_repo_policy(store.root, stack_hint="python-ts")
     verify_cfg = policy.get("verify") or {}
     base = base_override or policy["base_branch"]
     configured_components = [str(c).strip() for c in (verify_cfg.get("components") or []) if str(c).strip()] or None
-    eff_vitest_workers, vitest_clamped = _resolve_capped_workers(
-        vitest_workers,
-        verify_cfg.get("vitest_workers"),
-        default="50%",
-    )
-    eff_pytest_workers, pytest_clamped = _resolve_capped_workers(
-        pytest_workers,
-        verify_cfg.get("pytest_workers"),
-        default=None,
-    )
+    if allow_uncapped_workers and vitest_workers is not None:
+        eff_vitest_workers, vitest_clamped = str(vitest_workers).strip() or "50%", False
+    else:
+        eff_vitest_workers, vitest_clamped = _resolve_capped_workers(
+            vitest_workers,
+            verify_cfg.get("vitest_workers"),
+            default="50%",
+        )
+    if allow_uncapped_workers and pytest_workers is not None:
+        eff_pytest_workers, pytest_clamped = str(pytest_workers).strip() or None, False
+    else:
+        eff_pytest_workers, pytest_clamped = _resolve_capped_workers(
+            pytest_workers,
+            verify_cfg.get("pytest_workers"),
+            default=None,
+        )
     sequential_components = bool(verify_cfg.get("sequential_components", True))
     eff_pre_check_timeout = int(verify_cfg["pre_check_timeout"]) if verify_cfg.get("pre_check_timeout") else None
     wt = worktree.expanduser().resolve()
@@ -1291,7 +1312,7 @@ def run_python_ts_verify(
         changed = git_diff_files(wt, f"{base}...HEAD")
         components = _detect_py_ts_components(changed, configured=configured_components)
 
-    job_dir = store.factory_dir / "jobs" / job_id
+    job_dir = standalone_out.expanduser().resolve() if standalone_out is not None else (store.factory_dir / "jobs" / job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
     verify_path = job_dir / "verify.md"
     verify_log = job_dir / "verify.log"
@@ -1311,9 +1332,12 @@ def run_python_ts_verify(
             "pre_check_failures": [],
             "duration_seconds": elapsed,
         }
-        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
-        store.emit_event(job_id, "verify.completed", summary)
-        sync_repo_to_db(store.root)
+        if standalone_out is not None:
+            atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+        else:
+            store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+            store.emit_event(job_id, "verify.completed", summary)
+            sync_repo_to_db(store.root)
         return {"job_id": job_id, **summary, "verify_file": str(verify_path)}
 
     runnable = [c for c in components if (wt / c).exists()]
@@ -1563,7 +1587,10 @@ def run_python_ts_verify(
         "pre_check_failures": pre_check_failures,
         "duration_seconds": elapsed,
     }
-    store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
-    store.emit_event(job_id, "verify.completed", summary)
-    sync_repo_to_db(store.root)
+    if standalone_out is not None:
+        atomic_write_text(job_dir / "verify-summary.json", json.dumps(summary, indent=2) + "\n")
+    else:
+        store.update_job(job_id, lambda j: {**j, "verify": summary, "updated": utc_now_iso()})
+        store.emit_event(job_id, "verify.completed", summary)
+        sync_repo_to_db(store.root)
     return {"job_id": job_id, **summary, "verify_file": str(verify_path), "verify_log": str(verify_log)}
