@@ -14,14 +14,32 @@ export interface ProjectSummary {
   last_synced_at: string | null;
 }
 
+export interface JobDispatchEntry {
+  role: string;
+  round: number;
+  runtime: string;
+  kind?: string;
+  profile?: string;
+  status: string;
+  pane_id?: string | null;
+  pane_closed?: boolean;
+  duration_s?: number;
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+}
+
 export interface JobRuntime {
-  kind: string;
+  kind?: string;
   session?: string;
   workspace_id?: string;
   tab_id?: string;
   pane_id?: string;
   agent_name?: string | null;
   updated_at?: string;
+  profile?: string;
+  routes?: Record<string, string>;
+  dispatches?: JobDispatchEntry[];
 }
 
 export interface JobTrackerInfo {

@@ -487,6 +487,52 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                     </a>
                   </div>
                 )}
+                {((detail?.runtime?.profile && detail.runtime.profile !== 'inline') ||
+                  (detail?.runtime?.routes &&
+                    Object.values(detail.runtime.routes).some((rt) => rt && rt !== 'inline')) ||
+                  (detail?.runtime?.dispatches && detail.runtime.dispatches.length > 0)) && (
+                  <div className="pt-1.5 border-t border-zinc-200/70 dark:border-zinc-800 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-zinc-500">Routing:</span>
+                      {detail?.runtime?.profile && (
+                        <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                          {detail.runtime.profile}
+                        </span>
+                      )}
+                      {detail?.runtime?.routes &&
+                        Object.entries(detail.runtime.routes)
+                          .filter(([, rt]) => rt && rt !== 'inline')
+                          .map(([role, rt]) => (
+                            <span
+                              key={role}
+                              className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                            >
+                              {role} → {rt}
+                            </span>
+                          ))}
+                    </div>
+                    {detail?.runtime?.dispatches && detail.runtime.dispatches.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-zinc-500">Dispatches:</span>
+                        {detail.runtime.dispatches.slice(-6).map((d, idx) => (
+                          <span
+                            key={`${d.role}-${d.round}-${idx}`}
+                            title={d.error || `${d.role} round ${d.round} via ${d.runtime} (${d.status})`}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                              d.status === 'completed'
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                : d.status === 'blocked'
+                                  ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                                  : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                            }`}
+                          >
+                            R{d.round} {d.role} ({d.runtime}) · {formatDuration(d.duration_s ?? null)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {(detail?.tracker || detail?.tracker_config?.provider !== 'none') && (
                   <div className="pt-1 border-t border-zinc-200/70 dark:border-zinc-800 space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">

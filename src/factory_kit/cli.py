@@ -16,6 +16,7 @@ from sqlalchemy import select
 from factory_kit import __version__
 from factory_kit.adapters.forge import sync_project
 from factory_kit.adapters.herdr import (
+    HerdrError,
     current_herdr_context,
     herdr_sidebar_snippet,
     herdr_status,
@@ -46,6 +47,12 @@ from factory_kit.daemon import (
 )
 from factory_kit.db.models import Job, JobArtifact, JobCheck, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
+from factory_kit.dispatch import (
+    VALID_ROLES,
+    dispatch_role,
+    parse_route_overrides,
+    plan_route,
+)
 from factory_kit.guard import run_guard_stdin
 from factory_kit.herdr_mod import herdr_mod_status, install_herdr_mod, uninstall_herdr_mod
 from factory_kit.ingest import (
@@ -805,6 +812,7 @@ def cmd_list_checks(args: argparse.Namespace) -> int:
 
 def cmd_init_job(args: argparse.Namespace) -> int:
     root = _resolve_repo_for_cli(args.root, args.project)
+    route_overrides = parse_route_overrides(args.route)
     out = workflow_init_job(
         root,
         slug=args.slug,
@@ -815,9 +823,64 @@ def cmd_init_job(args: argparse.Namespace) -> int:
         feature_file=args.feature_file,
         feature=args.feature,
         ui=bool(args.ui),
+        profile=args.profile,
+        route_overrides=route_overrides or None,
     )
     print(json.dumps(out))
     return 0
+
+
+def cmd_plan_route(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    overrides = parse_route_overrides(args.route)
+    out = plan_route(
+        root,
+        job_id=args.job_id,
+        profile=args.profile,
+        route_overrides=overrides or None,
+        save=bool(args.save),
+    )
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("ready") else 1
+
+
+def cmd_set_route(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    overrides = parse_route_overrides(args.route)
+    out = plan_route(
+        root,
+        job_id=args.job_id,
+        profile=args.profile,
+        route_overrides=overrides or None,
+        save=True,
+    )
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("ready") else 1
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    root = _resolve_repo_for_cli(args.root, args.project)
+    overrides = parse_route_overrides(args.route)
+    picked = [p.strip() for p in args.picked_reviewers.split(",") if p.strip()] if args.picked_reviewers else None
+    keep_pane: bool | None = True if args.keep_pane else (False if args.close_pane else None)
+    show_tab: bool | None = True if args.show_tab else None
+    out = dispatch_role(
+        root,
+        args.job_id,
+        role=args.role,
+        round_num=args.round,
+        worktree=Path(args.worktree) if args.worktree else None,
+        profile=args.profile,
+        route_overrides=overrides or None,
+        picked_reviewers=picked,
+        extra_note=args.note,
+        timeout_s=args.timeout,
+        keep_pane=keep_pane,
+        show_tab=show_tab,
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("ok") else 1
 
 
 def cmd_transition(args: argparse.Namespace) -> int:
@@ -1327,6 +1390,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_ij.add_argument("--feature-file")
     p_ij.add_argument("--feature")
     p_ij.add_argument("--ui", action="store_true")
+    p_ij.add_argument("--profile", help="Optional multi-runtime routing profile (e.g. inline, cross-review)")
+    p_ij.add_argument("--route", action="append", help="Per-role runtime override (e.g. principal=codex,builder=agy-gemini)")
+
+    p_plrt = sub.add_parser("plan-route", help="Resolve role->runtime routing plan and run preflight checks")
+    p_plrt.add_argument("job_id", nargs="?")
+    p_plrt.add_argument("--project")
+    p_plrt.add_argument("--profile", help="Override routing profile name")
+    p_plrt.add_argument("--route", action="append", help="Override role=runtime (repeatable or comma-separated)")
+    p_plrt.add_argument("--save", action="store_true", help="Persist resolved route to JOB/route.json and board.json")
+
+    p_srt = sub.add_parser("set-route", help="Persist routing profile/overrides for a job (e.g. at spec-review or rework)")
+    p_srt.add_argument("job_id")
+    p_srt.add_argument("--project")
+    p_srt.add_argument("--profile", help="Routing profile name")
+    p_srt.add_argument("--route", action="append", help="Override role=runtime (repeatable or comma-separated)")
+
+    p_disp = sub.add_parser("dispatch", help="Dispatch one factory role to an external CLI runtime via Herdr (`hc`)")
+    p_disp.add_argument("job_id")
+    p_disp.add_argument("--role", required=True, help=f"Factory role ({', '.join(VALID_ROLES)})")
+    p_disp.add_argument("--round", type=int, help="Round number (0 for spec_writer, 1+ for build/review)")
+    p_disp.add_argument("--worktree", help="Worktree path (required for build/review roles; defaults to job.worktree)")
+    p_disp.add_argument("--project")
+    p_disp.add_argument("--profile", help="Temporary routing profile override for this dispatch")
+    p_disp.add_argument("--route", action="append", help="Temporary role=runtime override for this dispatch")
+    p_disp.add_argument("--picked-reviewers", help="Comma-separated picked reviewers list (passed into review brief)")
+    p_disp.add_argument("--note", help="Optional one-line note appended to the brief")
+    p_disp.add_argument("--timeout", type=int, help="Override dispatch timeout in seconds")
+    p_disp.add_argument("--keep-pane", action="store_true", help="Keep the Herdr terminal alive after completion")
+    p_disp.add_argument("--close-pane", action="store_true", help="Force-close the Herdr terminal after completion")
+    p_disp.add_argument("--show-tab", action="store_true", help="Promote background child terminal into a visible Herdr tab")
+    p_disp.add_argument("--dry-run", action="store_true", help="Generate brief and print launch plan without invoking hc")
 
     p_tr = sub.add_parser("transition", help="Transition a job stage and log duration/event")
     p_tr.add_argument("job_id")
@@ -1519,6 +1613,9 @@ DISPATCH = {
     "stats": cmd_stats,
     "list-checks": cmd_list_checks,
     "init-job": cmd_init_job,
+    "plan-route": cmd_plan_route,
+    "set-route": cmd_set_route,
+    "dispatch": cmd_dispatch,
     "transition": cmd_transition,
     "set-review": cmd_set_review,
     "close-round": cmd_close_round,
@@ -1549,7 +1646,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return DISPATCH[args.command](args)
-    except (KeyError, ValueError, FileNotFoundError, PermissionError, TrackerError) as exc:
+    except (KeyError, ValueError, FileNotFoundError, PermissionError, TrackerError, HerdrError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
 

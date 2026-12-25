@@ -13,12 +13,13 @@ The session running this skill is **the orchestrator**. Run every board/lifecycl
 - Branch `factory/<job-id>`, worktree `ROOT/.worktrees/<job-id>`.
 - Base branch = `policy.base_branch` (e.g. `origin/dev`, remote `origin`, branch `dev`).
 - Settings: `MAX_REWORKS = 2` (review rounds 1–3). **Never merge into `dev`/`main` locally and never push `dev`/`main`: every job ends as a pull request.**
+- **Multi-runtime routing (opt-in via Herdr `hc`):** Before spawning any role (`spec_writer`, `builder`, `principal`, `security`, `uiux`, `e2e`), check `factory-kit plan-route <job-id>`. If the role resolves to `inline` (default), spawn the native subagent as usual. If it resolves to `herdr`, run `factory-kit dispatch <job-id> --role <role> [--round <N>] [--worktree <worktree>]` instead (it renders a self-contained brief, runs the configured CLI in `hc`, waits for the file contract + sentinel, and closes the pane automatically to save RAM). Users can pass `--profile <name>` or `--route role=runtime,...` on `/factory`, `/factory next`, `/factory ready`, or `/factory rework` (persist via `factory-kit set-route <job-id> ...`).
 
 ## Commands
 
-### `/factory <feature>` (or `/factory --ready <feature>`)
-1. Run `factory-kit init-job --slug <slug> --title <title> --feature <text>` (pass `--idea-slug`, `--idea-n`, `--idea-m` when called from `/factory next`). Capture `{id, job_dir, branch, worktree}`.
-2. **Spec.** Spawn `factory-spec-writer` with `ROOT`, `JOB`, and `JOB/feature.md`. Verify `JOB/spec.md` exists.
+### `/factory <feature>` (or `/factory --ready <feature>`, optional `--profile <name>` / `--route role=runtime,...`)
+1. Run `factory-kit init-job --slug <slug> --title <title> --feature <text>` (pass `--idea-slug`, `--idea-n`, `--idea-m` when called from `/factory next`; pass `--profile`/`--route` if requested). Capture `{id, job_dir, branch, worktree}`.
+2. **Spec.** Run `factory-kit plan-route <job-id>`. If `spec_writer` is `herdr`, run `factory-kit dispatch <job-id> --role spec_writer --round 0`; otherwise spawn `factory-spec-writer` with `ROOT`, `JOB`, and `JOB/feature.md`. Verify `JOB/spec.md` exists.
 3. **Spec Gate.** Run `factory-kit check-spec-gate <job-id>`.
    - **If `auto_ready: true`** or `--ready`: print assumptions, run `factory-kit transition <job-id> --stage build --round 1 --skip-gate spec-review-auto-ready` (or `spec-review-ready-flag`), and run **Build (start)**.
    - **Otherwise:** run `factory-kit transition <job-id> --stage spec-review`. Tell the user the spec path, `ac_count`, and every item under `Assumptions / questions` verbatim. End with `/factory ready <job-id>` or `/factory revise <job-id> <note>`. Stop.
@@ -30,8 +31,8 @@ The session running this skill is **the orchestrator**. Run every board/lifecycl
 ### `/factory revise <job-id> <note>`
 Only for `spec-review`. Append dated note to `JOB/spec-notes.md`, snapshot `JOB/spec.md` → `JOB/spec.v<n>.md`, run `factory-kit transition <job-id> --stage spec`, re-run `factory-spec-writer` (revision mode), and re-run **Spec Gate**.
 
-### `/factory ready <job-id>`
-Only for `spec-review`. Append `Ready: <date>` to `JOB/spec-notes.md`, run `factory-kit transition <job-id> --stage build --round 1`, and run **Build (start)**.
+### `/factory ready <job-id>` (optional `--profile <name>` / `--route role=runtime,...`)
+Only for `spec-review`. If `--profile` or `--route` is supplied, run `factory-kit set-route <job-id> ...`. Append `Ready: <date>` to `JOB/spec-notes.md`, run `factory-kit transition <job-id> --stage build --round 1`, and run **Build (start)**.
 
 ### Build (start)
 1. `git fetch origin <base>` then `git worktree add --no-track ROOT/.worktrees/<job-id> -b factory/<job-id> origin/<base>`.

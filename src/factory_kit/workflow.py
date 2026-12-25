@@ -239,6 +239,8 @@ def workflow_init_job(
     feature_file: str | None = None,
     feature: str | None = None,
     ui: bool = False,
+    profile: str | None = None,
+    route_overrides: dict[str, str] | None = None,
     sync_db: bool = True,
 ) -> dict[str, Any]:
     clean_slug = re.sub(r"[^a-z0-9-]+", "-", slug.strip().lower()).strip("-")
@@ -291,6 +293,17 @@ def workflow_init_job(
         "checks": [],
     }
     store.create_job(job)
+    route_plan: dict[str, Any] | None = None
+    if profile or route_overrides:
+        from factory_kit.dispatch import plan_route
+
+        route_plan = plan_route(
+            root,
+            job_id,
+            profile=profile,
+            route_overrides=route_overrides,
+            save=True,
+        )
     if herdr_ctx and herdr_ctx.get("pane_id"):
         report_job_metadata(
             str(herdr_ctx["pane_id"]),
@@ -301,12 +314,16 @@ def workflow_init_job(
         )
     if sync_db:
         sync_repo_to_db(root)
-    return {
+    out: dict[str, Any] = {
         "id": job_id,
         "job_dir": str(job_dir),
         "branch": job["branch"],
         "worktree": job["worktree"],
     }
+    if route_plan is not None:
+        out["profile"] = route_plan["profile"]
+        out["routes"] = route_plan["routes"]
+    return out
 
 
 def workflow_transition(
@@ -349,7 +366,9 @@ def workflow_transition(
             if skip_gate not in skipped:
                 skipped.append(skip_gate)
         if herdr_ctx:
-            job["runtime"] = herdr_ctx
+            existing_rt = dict(job.get("runtime") or {}) if isinstance(job.get("runtime"), dict) else {}
+            existing_rt.update(herdr_ctx)
+            job["runtime"] = existing_rt
         job["updated"] = now_iso
         return job
 

@@ -74,6 +74,18 @@ DEFAULT_VERIFY_QUEUE_CONFIG: dict[str, Any] = {
     "queue_poll_ms": 1000,
 }
 
+DEFAULT_DISPATCH_CONFIG: dict[str, Any] = {
+    "max_active_workers": 2,
+    "queue_poll_ms": 1000,
+    "default_timeout_s": 1200,
+    "startup_timeout_s": 60,
+    "close_pane_on_done": True,
+    "show_tab": False,
+    "fallback_to_inline": False,
+}
+
+KNOWN_RUNTIME_KINDS: frozenset[str] = frozenset({"claude", "codex", "agy", "pi", "gemini", "custom"})
+
 DEFAULT_TRACKER_CONFIG: dict[str, Any] = {
     "provider": "none",
     "enabled": False,
@@ -135,6 +147,67 @@ def get_verify_queue_config() -> dict[str, Any]:
     return merged
 
 
+def get_dispatch_config() -> dict[str, Any]:
+    cfg = load_global_config()
+    raw = cfg.get("dispatch")
+    merged = copy.deepcopy(DEFAULT_DISPATCH_CONFIG)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    return merged
+
+
+def _infer_runtime_kind(argv: list[str]) -> str:
+    if not argv:
+        return "custom"
+    exe = Path(argv[0]).name.lower()
+    if exe in ("claude", "hdclaude"):
+        return "claude"
+    if exe == "codex":
+        return "codex"
+    if exe in ("agy", "antigravity"):
+        return "agy"
+    if exe in ("pi", "hd-agent"):
+        return "pi"
+    if exe == "gemini":
+        return "gemini"
+    return "custom"
+
+
+def get_runtimes_config() -> dict[str, dict[str, Any]]:
+    """Return normalized [runtimes.<id>] definitions from ~/.factory-kit/config.toml."""
+    cfg = load_global_config()
+    raw = cfg.get("runtimes")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for rt_id, entry in raw.items():
+        key = str(rt_id).strip()
+        if not key or not isinstance(entry, dict):
+            continue
+        raw_argv = entry.get("argv")
+        if isinstance(raw_argv, str):
+            argv = shlex.split(raw_argv)
+        elif isinstance(raw_argv, list):
+            argv = [str(a) for a in raw_argv if str(a).strip()]
+        else:
+            argv = []
+        kind = str(entry.get("kind") or "").strip().lower() or _infer_runtime_kind(argv)
+        machine = str(entry.get("machine") or "").strip()
+        timeout_raw = entry.get("timeout_s")
+        timeout_s = int(timeout_raw) if isinstance(timeout_raw, (int, float)) and int(timeout_raw) > 0 else None
+        raw_env = entry.get("env")
+        env_map = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+        out[key] = {
+            "id": key,
+            "argv": argv,
+            "kind": kind if kind in KNOWN_RUNTIME_KINDS else "custom",
+            "machine": machine,
+            "timeout_s": timeout_s,
+            "env": env_map,
+        }
+    return out
+
+
 def save_global_config(cfg: dict[str, Any]) -> Path:
     home = get_home_dir()
     home.mkdir(parents=True, exist_ok=True)
@@ -145,14 +218,40 @@ def save_global_config(cfg: dict[str, Any]) -> Path:
         lines.append(f"database_url = {_toml_quote(str(db_url))}")
         lines.append("")
 
-    for section_name in ("server", "herdr", "verify"):
+    for section_name in ("server", "herdr", "verify", "dispatch"):
         section = cfg.get(section_name)
         if isinstance(section, dict) and section:
             lines.append(f"[{section_name}]")
             for key, val in section.items():
-                if val is not None:
+                if val is not None and not isinstance(val, dict):
                     lines.append(f"{key} = {_toml_value(val)}")
             lines.append("")
+
+    runtimes = cfg.get("runtimes")
+    if isinstance(runtimes, dict):
+        for rt_id, rt_cfg in runtimes.items():
+            if not isinstance(rt_cfg, dict) or not rt_cfg:
+                continue
+            key_label = rt_id if re.match(r"^[A-Za-z0-9_-]+$", str(rt_id)) else _toml_quote(str(rt_id))
+            lines.append(f"[runtimes.{key_label}]")
+            nested_env: dict[str, Any] | None = None
+            for key, val in rt_cfg.items():
+                if val is None or key == "id":
+                    continue
+                if key == "env" and isinstance(val, dict):
+                    if val:
+                        nested_env = val
+                    continue
+                if isinstance(val, dict):
+                    continue
+                lines.append(f"{key} = {_toml_value(val)}")
+            lines.append("")
+            if nested_env:
+                lines.append(f"[runtimes.{key_label}.env]")
+                for ek, ev in nested_env.items():
+                    if ev is not None:
+                        lines.append(f"{ek} = {_toml_value(ev)}")
+                lines.append("")
 
     for proj in cfg.get("projects", []):
         lines.append("[[projects]]")
@@ -542,6 +641,42 @@ def load_repo_policy(root: Path, stack_hint: str | None = None) -> dict[str, Any
     policy["forge"] = repo_cfg.get("project", {}).get("forge") or detect_project(root)["forge"]
     policy["stack"] = stack
     return policy
+
+
+def load_routing_config(root: Path) -> dict[str, Any]:
+    """Load per-project multi-runtime routing config from factory/config.json."""
+    repo_cfg = load_repo_config(root)
+    raw = repo_cfg.get("routing")
+    default_profile = "inline"
+    profiles: dict[str, dict[str, str]] = {"inline": {}}
+    remote_roots: dict[str, str] = {}
+    if isinstance(raw, dict):
+        dp = str(raw.get("default_profile") or "inline").strip()
+        if dp:
+            default_profile = dp
+        raw_profiles = raw.get("profiles")
+        if isinstance(raw_profiles, dict):
+            for pname, mapping in raw_profiles.items():
+                clean_name = str(pname).strip()
+                if not clean_name or not isinstance(mapping, dict):
+                    continue
+                profiles[clean_name] = {
+                    str(role).strip().lower(): str(rt).strip()
+                    for role, rt in mapping.items()
+                    if str(role).strip() and str(rt).strip()
+                }
+        raw_remote = raw.get("remote_roots")
+        if isinstance(raw_remote, dict):
+            remote_roots = {
+                str(m).strip(): str(p).strip()
+                for m, p in raw_remote.items()
+                if str(m).strip() and str(p).strip()
+            }
+    return {
+        "default_profile": default_profile,
+        "profiles": profiles,
+        "remote_roots": remote_roots,
+    }
 
 
 def load_tracker_config(root: Path) -> dict[str, Any]:
