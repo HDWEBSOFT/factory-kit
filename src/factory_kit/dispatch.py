@@ -23,6 +23,7 @@ from factory_kit.adapters.herdr import (
     HerdrError,
     exec_remote,
     get_terminal,
+    job_terminal_name,
     kill_terminal,
     notify,
     read_agent_output,
@@ -911,7 +912,7 @@ def dispatch_role(
     runtime_id = str(role_plan["runtime"])
     argv = list(role_plan["argv"])
     machine = str(role_plan.get("machine") or "") or None
-    slug_safe = re.sub(r"[^a-z0-9-]+", "-", f"fk-{job_id}-{norm_role}-r{eff_round}".lower()).strip("-")[:48]
+    slug_safe = job_terminal_name("fk", job_id, f"{norm_role}-r{eff_round}")
 
     remote_machine_info: dict[str, Any] | None = None
     hc_machine: str | None = None

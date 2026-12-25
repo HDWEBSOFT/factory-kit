@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -898,6 +899,25 @@ def get_terminal(target: str, *, timeout: float = 4.0) -> dict[str, Any]:
         "first_message": parsed.get("first_message") if isinstance(parsed.get("first_message"), dict) else None,
         "raw": parsed,
     }
+
+
+TERMINAL_NAME_MAX: int = 32  # hc accepts 1-32 characters of a-z 0-9 - _ .
+
+
+def job_terminal_name(prefix: str, job_id: str, suffix: str) -> str:
+    """Build a terminal name that fits hc's limit by shortening only the job id.
+
+    The suffix (random token, or role and round) keeps names distinct, so it is never cut.
+    """
+
+    def slug(value: str) -> str:
+        return re.sub(r"[^a-z0-9-]+", "-", value.lower()).strip("-")
+
+    prefix, job, suffix = slug(prefix), slug(job_id), slug(suffix)
+    room = TERMINAL_NAME_MAX - len(prefix) - len(suffix) - 2
+    if room < 1:
+        raise ValueError(f"Terminal name parts are too long: {prefix!r}, {suffix!r}")
+    return f"{prefix}-{job[:room].rstrip('-')}-{suffix}"
 
 
 def spawn_worker_terminal(

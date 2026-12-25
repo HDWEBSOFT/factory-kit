@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -269,7 +270,7 @@ def test_dispatch_role_herdr_lifecycle_closes_pane_and_handles_blocked(
     monkeypatch.setattr("factory_kit.dispatch.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
     monkeypatch.setattr("factory_kit.dispatch._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
 
-    init_out = workflow_init_job(repo, slug="review-test", title="Review test", sync_db=False)
+    init_out = workflow_init_job(repo, slug="files-storage-key-index", title="Review test", sync_db=False)
     job_id = init_out["id"]
     wt = repo / ".worktrees" / job_id
     wt.mkdir(parents=True)
@@ -328,6 +329,9 @@ def test_dispatch_role_herdr_lifecycle_closes_pane_and_handles_blocked(
     assert len(calls["killed"]) == 1
     assert calls["killed"][0][0] == "t42"
     assert calls["killed"][0][1]["remove"] is True
+    # hc rejects names over 32 characters; role and round must survive shortening
+    assert re.fullmatch(r"fk-001-files-[a-z-]+-principal-r1", calls["spawned"][0]["name"])
+    assert len(calls["spawned"][0]["name"]) <= 32
 
     # Verify history recorded in board.json
     store = RepoBoardStore(repo, project_slug="demo-repo")

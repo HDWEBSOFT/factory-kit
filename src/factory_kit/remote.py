@@ -22,6 +22,7 @@ from factory_kit.adapters.herdr import (
     exec_remote,
     get_machine_status,
     get_terminal,
+    job_terminal_name,
     kill_terminal,
     list_machines,
     read_agent_output,
@@ -327,7 +328,8 @@ def sync_worktree_to_remote(
     base_sha = bundle["base_sha"]
 
     def _run_remote_checkout(bundle_bytes: bytes, *, already_present: bool = False) -> dict[str, Any]:
-        target_ref = head_sha if already_present else "FETCH_HEAD"
+        # Not FETCH_HEAD: git keeps one per worktree, and the fetch below runs in the main one.
+        target_ref = head_sha
         if not already_present:
             write_remote_bytes(hc_machine, remote_bundle, bundle_bytes, timeout=90.0)
         base_branch_short = base_ref.split("/", 1)[1] if base_ref.startswith("origin/") else base_ref
@@ -663,7 +665,7 @@ def run_remote_verify(
         remote_script = posixpath.join(remote_stage, "run-verify.sh")
         write_remote_file(hc_machine, remote_script, runner_sh, timeout=20.0)
 
-        term_name = re.sub(r"[^a-z0-9-]+", "-", f"fk-verify-{job_id}-{token}".lower()).strip("-")[:48]
+        term_name = job_terminal_name("fkv", job_id, token)
         terminal_addr: str | None = None
         timed_out = False
 
