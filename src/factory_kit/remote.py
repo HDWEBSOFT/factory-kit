@@ -185,20 +185,28 @@ def _git_run(cwd: Path, args: list[str], *, check: bool = True) -> subprocess.Co
     )
 
 
-def _list_remote_commit_tips(hc_machine: str, remote_root: str, *, limit: int = 40) -> list[str]:
-    """Query the remote repo's recent commit tips so we can compute a minimal delta bundle."""
+def _list_remote_commit_tips(
+    hc_machine: str,
+    remote_root: str,
+    *,
+    remote_wt: str | None = None,
+    limit: int = 40,
+) -> list[str]:
+    """Query the remote repo's recent commit tips (including refs/fk-sync and warm worktree HEAD)."""
+    parts: list[str] = []
+    if remote_wt:
+        parts.append(
+            f"if [ -e {shlex.quote(remote_wt)}/.git ]; then "
+            f"git -C {shlex.quote(remote_wt)} rev-parse HEAD 2>/dev/null || true; "
+            "fi"
+        )
+    parts.append(
+        f"git -C {shlex.quote(remote_root)} for-each-ref --sort=-committerdate "
+        "--format='%(objectname)' refs/fk-sync refs/heads refs/remotes/origin 2>/dev/null || true"
+    )
     res = exec_remote(
         hc_machine,
-        [
-            "git",
-            "-C",
-            remote_root,
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(objectname)",
-            "refs/heads",
-            "refs/remotes/origin",
-        ],
+        ["sh", "-c", "; ".join(parts)],
         timeout=15.0,
     )
     if not res["ok"]:
@@ -341,6 +349,30 @@ def _resolve_remote_worktree_path(remote_root: str, worktree_rel: str) -> str:
     return posixpath.normpath(posixpath.join(remote_root, worktree_rel))
 
 
+def _warm_worktree_for_slot(base_rel: str, slot_index: int | None) -> str:
+    clean = str(base_rel or ".worktrees/_verify-runner").rstrip("/")
+    if slot_index is None or slot_index <= 0:
+        return clean
+    return f"{clean}-{slot_index + 1}"
+
+
+def _build_bundle_fetch_refspecs(bundled_refs: list[str]) -> list[str]:
+    """Map bundled refs to persistent `refs/fk-sync/*` refspecs so future syncs compute tiny deltas."""
+    specs: list[str] = []
+    seen: set[str] = set()
+    for ref in bundled_refs:
+        if ref == "HEAD":
+            spec = "+HEAD:refs/fk-sync/head"
+        elif ref.startswith("refs/"):
+            spec = f"+{ref}:refs/fk-sync/base"
+        else:
+            spec = ref
+        if spec not in seen:
+            seen.add(spec)
+            specs.append(spec)
+    return specs or ["+HEAD:refs/fk-sync/head"]
+
+
 def sync_worktree_to_remote(
     machine_info: dict[str, Any],
     local_worktree: Path,
@@ -358,7 +390,7 @@ def sync_worktree_to_remote(
     token = secrets.token_hex(6)
     remote_bundle = f"/tmp/fk-bundle-{token}.bundle"
 
-    remote_tips = _list_remote_commit_tips(hc_machine, remote_root)
+    remote_tips = _list_remote_commit_tips(hc_machine, remote_root, remote_wt=remote_wt)
     bundle = create_git_bundle(local_worktree, base_ref, exclude_commits=remote_tips, force_full=False)
     head_sha = bundle["head_sha"]
     base_sha = bundle["base_sha"]
@@ -387,8 +419,8 @@ def sync_worktree_to_remote(
         )
         fetch_stmt = ""
         if not already_present:
-            refs_to_fetch = list(bundled_refs or ["HEAD"])
-            refs_arg = " ".join(shlex.quote(r) for r in refs_to_fetch)
+            refspecs = _build_bundle_fetch_refspecs(list(bundled_refs or ["HEAD"]))
+            refs_arg = " ".join(shlex.quote(r) for r in refspecs)
             fetch_stmt = (
                 f"git -C {shlex.quote(remote_root)} fetch --no-tags --quiet {shlex.quote(remote_bundle)} {refs_arg}; "
             )
@@ -684,13 +716,13 @@ def run_remote_verify(
     local_verify_md = job_dir / "verify.md"
     local_verify_log = job_dir / "verify.log"
 
-    def _run_body() -> dict[str, Any]:
+    def _run_body(slot_index: int | None = None) -> dict[str, Any]:
         started = time.monotonic()
         sync_info = sync_worktree_to_remote(
             m_check,
             wt,
             base,
-            worktree_rel=m_check["warm_worktree"],
+            worktree_rel=_warm_worktree_for_slot(m_check["warm_worktree"], slot_index),
             sync_known_failures=store.factory_dir / "known-failures.txt",
         )
         remote_wt = sync_info["remote_worktree"]
@@ -877,7 +909,7 @@ def run_remote_verify(
             exec_remote(hc_machine, ["rm", "-rf", remote_stage], timeout=15.0)
 
     if no_queue:
-        return _run_body()
+        return _run_body(None)
 
     with acquire_verify_slot(
         slug,
@@ -886,5 +918,5 @@ def run_remote_verify(
         machine=machine_id,
         max_concurrent=m_check["verify_max_concurrent"],
         on_wait=on_queue_wait,
-    ):
-        return _run_body()
+    ) as slot_index:
+        return _run_body(slot_index)

@@ -610,3 +610,65 @@ def test_sync_worktree_includes_advanced_base_commit_when_branch_behind_dev(
     assert post_check.returncode == 0
     diff_files = _git(runner, "diff", "--name-only", f"{new_dev_sha}...HEAD").splitlines()
     assert diff_files == ["app.txt"]
+
+
+def test_sync_worktree_persists_fk_sync_refs_so_second_sync_is_tiny_delta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When remote's refs/heads/dev is stale, first sync persists refs/fk-sync/* so
+    subsequent syncs send only a tiny delta (~KB) instead of re-sending months of history."""
+    repo = tmp_path / "local-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "dev")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "initial")
+
+    # Clone stale remote at initial commit
+    remote = tmp_path / "remote-stale"
+    subprocess.run(["git", "clone", "-q", str(repo), str(remote)], check=True)
+
+    # Simulate 4 months of dev history with ~120 KB incompressible blob
+    import os as _os
+
+    (repo / "big_history.bin").write_bytes(_os.urandom(120 * 1024))
+    _git(repo, "add", "big_history.bin")
+    _git(repo, "commit", "-q", "-m", "months of dev commits")
+
+    # Job 1 worktree branched off current dev
+    wt1 = repo / ".worktrees" / "001-job"
+    _git(repo, "worktree", "add", "-q", "-b", "factory/001-job", str(wt1), "dev")
+    (wt1 / "job1.txt").write_text("job1 small change\n", encoding="utf-8")
+    _git(wt1, "add", "job1.txt")
+    _git(wt1, "commit", "-q", "-m", "job1")
+
+    def local_exec(m: str, cmd: list[str], *, cwd: Any = None, **kw: Any) -> dict[str, Any]:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+    monkeypatch.setattr("factory_kit.remote.exec_remote", local_exec)
+    monkeypatch.setattr("factory_kit.remote.write_remote_bytes", lambda m, p, data, **kw: Path(p).write_bytes(data))
+    machine = {"hc_machine": "box", "root_path": str(remote), "warm_worktree": ".worktrees/_verify-runner"}
+
+    # First sync transfers the 120 KB history + job1 and pins refs/fk-sync/*
+    sync1 = sync_worktree_to_remote(machine, wt1, "dev")
+    assert sync1["bundle_bytes"] > 100 * 1024
+    fk_refs = _git(remote, "for-each-ref", "--format=%(refname)", "refs/fk-sync").splitlines()
+    assert "refs/fk-sync/head" in fk_refs
+    assert "refs/fk-sync/base" in fk_refs
+
+    # Job 2 worktree branched off same dev (adds 1 tiny file); remote's refs/heads/dev is STILL stale!
+    wt2 = repo / ".worktrees" / "002-job"
+    _git(repo, "worktree", "add", "-q", "-b", "factory/002-job", str(wt2), "dev")
+    (wt2 / "job2.txt").write_text("job2 small change\n", encoding="utf-8")
+    _git(wt2, "add", "job2.txt")
+    _git(wt2, "commit", "-q", "-m", "job2")
+
+    sync2 = sync_worktree_to_remote(machine, wt2, "dev")
+    # Second sync must NOT re-send the 120 KB history — only the tiny delta!
+    assert sync2["incremental"] is True
+    assert sync2["bundle_bytes"] < 8 * 1024
+    assert _git(remote / ".worktrees" / "_verify-runner", "rev-parse", "HEAD") == sync2["head_sha"]
