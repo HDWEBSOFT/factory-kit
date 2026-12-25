@@ -38,7 +38,7 @@ from factory_kit.adapters.herdr import (
 from factory_kit.adapters.tracker.base import TrackerError
 from factory_kit.backlog import collect_backlog, read_idea_document
 from factory_kit.config import get_machines_config, load_remote_config, load_tracker_config, utc_now_iso
-from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project, TrackerLink
+from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, JobTokenUsage, Project, TrackerLink
 from factory_kit.db.session import create_db_engine, init_db, make_session_factory
 from factory_kit.ingest import (
     ingest_all,
@@ -51,6 +51,12 @@ from factory_kit.ingest import (
 )
 from factory_kit.remote import inspect_all_machines
 from factory_kit.search import search_artifacts
+from factory_kit.token_usage.queries import (
+    aggregate_usage_stats,
+    summarize_job_usage_compact,
+    summarize_job_usage_detail,
+)
+from factory_kit.token_usage.store import collect_for_job
 from factory_kit.tracker_sync import (
     get_project_tracker_status,
     inspect_project_tracker,
@@ -191,9 +197,11 @@ def _serialize_job(
     checks: list[JobCheck] | None = None,
     tracker_link: TrackerLink | None = None,
     parent_tracker_link: TrackerLink | None = None,
+    usage_rows: list[JobTokenUsage] | None = None,
 ) -> dict[str, Any]:
     job_checks = checks if checks is not None else list(job.checks)
     open_checks = sum(1 for c in job_checks if c.status in ("open", "failed"))
+    usage_compact = summarize_job_usage_compact(usage_rows) if usage_rows else None
     return {
         "project": project.slug,
         "project_name": project.name,
@@ -227,6 +235,7 @@ def _serialize_job(
         "history": json.loads(job.history_json),
         "runtime": json.loads(job.runtime_json) if job.runtime_json else None,
         "tracker": _serialize_tracker_link(tracker_link, job.tracker_json, parent_tracker_link),
+        "usage": usage_compact,
         "open_checks": open_checks,
         "total_checks": len(job_checks),
         "started_at": job.started_at,
@@ -777,10 +786,14 @@ def create_app(
 
             job_ids = [j.id for j, _ in rows]
             checks_by_job: dict[int, list[JobCheck]] = {jid: [] for jid in job_ids}
+            usage_by_job: dict[int, list[JobTokenUsage]] = {jid: [] for jid in job_ids}
             if job_ids:
                 all_checks = session.execute(select(JobCheck).where(JobCheck.job_id.in_(job_ids))).scalars().all()
                 for c in all_checks:
                     checks_by_job.setdefault(c.job_id, []).append(c)
+                all_usage = session.execute(select(JobTokenUsage).where(JobTokenUsage.job_id.in_(job_ids))).scalars().all()
+                for u in all_usage:
+                    usage_by_job.setdefault(u.job_id, []).append(u)
 
             proj_ids = list({p.id for _, p in rows})
             job_links: dict[tuple[int, str], TrackerLink] = {}
@@ -811,6 +824,7 @@ def create_app(
                         checks=checks_by_job.get(j.id, []),
                         tracker_link=t_link,
                         parent_tracker_link=p_link,
+                        usage_rows=usage_by_job.get(j.id, []),
                     )
                 )
             return {"jobs": out, "total": len(out)}
@@ -861,7 +875,24 @@ def create_app(
                 if job.idea_slug
                 else None
             )
-            data = _serialize_job(job, proj, checks=checks, tracker_link=t_link, parent_tracker_link=p_link)
+            usage_rows = (
+                session.execute(
+                    select(JobTokenUsage)
+                    .where(JobTokenUsage.job_id == job.id)
+                    .order_by(JobTokenUsage.round, JobTokenUsage.role, JobTokenUsage.model)
+                )
+                .scalars()
+                .all()
+            )
+            data = _serialize_job(
+                job,
+                proj,
+                checks=checks,
+                tracker_link=t_link,
+                parent_tracker_link=p_link,
+                usage_rows=usage_rows,
+            )
+            data["usage_detail"] = summarize_job_usage_detail(usage_rows)
             data["tracker_config"] = get_project_tracker_status(session, proj)
             data["checks"] = [
                 {
@@ -899,8 +930,49 @@ def create_app(
                 .scalars()
                 .all()
             )
-            data["artifacts"] = sorted(set(disk_artifacts) | set(db_artifacts))
+            data["artifacts"] = sorted(
+                a for a in (set(disk_artifacts) | set(db_artifacts)) if a != "usage.json"
+            )
             return data
+
+    @app.get("/api/jobs/{project_slug}/{job_key}/usage")
+    def get_job_usage(project_slug: str, job_key: str) -> dict[str, Any]:
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            usage_rows = (
+                session.execute(
+                    select(JobTokenUsage)
+                    .where(JobTokenUsage.job_id == job.id)
+                    .order_by(JobTokenUsage.round, JobTokenUsage.role, JobTokenUsage.model)
+                )
+                .scalars()
+                .all()
+            )
+            return {"project": proj.slug, "job_id": job.job_key, **summarize_job_usage_detail(usage_rows)}
+
+    @app.post("/api/jobs/{project_slug}/{job_key}/usage/sync")
+    def sync_job_usage(project_slug: str, job_key: str, request: Request) -> dict[str, Any]:
+        _enforce_local_mutation(request, active_csrf_token)
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            root = Path(proj.root_path)
+        collect_for_job(root, job_key)
+        with session_factory() as session:
+            job, proj = _load_job_and_project(session, project_slug, job_key)
+            ingest_project(session, proj)
+            session.commit()
+            usage_rows = (
+                session.execute(
+                    select(JobTokenUsage)
+                    .where(JobTokenUsage.job_id == job.id)
+                    .order_by(JobTokenUsage.round, JobTokenUsage.role, JobTokenUsage.model)
+                )
+                .scalars()
+                .all()
+            )
+            res = {"project": proj.slug, "job_id": job.job_key, **summarize_job_usage_detail(usage_rows)}
+        broadcast("board.updated", {"project": project_slug, "job_id": job_key, "usage_synced": True})
+        return res
 
     @app.get("/api/jobs/{project_slug}/{job_key}/artifacts/{artifact_path:path}")
     def read_job_artifact(project_slug: str, job_key: str, artifact_path: str) -> dict[str, Any]:
@@ -1348,6 +1420,9 @@ def create_app(
                 if j.verify_duration_s is not None:
                     bucket["verify_vals"].append(j.verify_duration_s)
 
+            usage_stats = aggregate_usage_stats(session, project=project, exclude=excluded)
+            proj_usage_map = usage_stats.get("by_project") or {}
+
             project_breakdown = [
                 {
                     "slug": b["slug"],
@@ -1359,6 +1434,9 @@ def create_app(
                     "escalated": b["escalated"],
                     "avg_active_seconds": int(sum(b["active_vals"]) / len(b["active_vals"])) if b["active_vals"] else None,
                     "avg_verify_seconds": int(sum(b["verify_vals"]) / len(b["verify_vals"])) if b["verify_vals"] else None,
+                    "tracked_usage_jobs": int((proj_usage_map.get(b["slug"]) or {}).get("tracked_jobs", 0)),
+                    "total_tokens": int((proj_usage_map.get(b["slug"]) or {}).get("total_tokens", 0)),
+                    "estimated_cost_usd": float((proj_usage_map.get(b["slug"]) or {}).get("estimated_cost_usd", 0.0)),
                 }
                 for b in sorted(by_project.values(), key=lambda x: x["slug"])
             ]
@@ -1371,6 +1449,7 @@ def create_app(
                 "avg_verify_seconds": int(sum(verify_vals) / len(verify_vals)) if verify_vals else None,
                 "escalated_jobs": escalated_jobs,
                 "open_checks": open_checks_total,
+                "usage": usage_stats,
                 "by_project": project_breakdown,
                 "escalation_triggers": [
                     {"trigger": k, "count": v} for k, v in trigger_counts.most_common(10)

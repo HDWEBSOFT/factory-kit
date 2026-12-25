@@ -26,6 +26,7 @@ from factory_kit.cli.setup_cmds import (
     cmd_version,
 )
 from factory_kit.cli.tracker_cmds import cmd_sync, cmd_tracker
+from factory_kit.cli.usage_cmds import cmd_usage, cmd_usage_hook
 from factory_kit.cli.verify_cmds import cmd_verify, cmd_verify_suite
 from factory_kit.cli.workflow_cmds import (
     cmd_add_check,
@@ -138,6 +139,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("stats", help="Show cross-project job statistics")
     p_st.add_argument("--project")
     p_st.add_argument("--json", action="store_true")
+
+    p_us = sub.add_parser("usage", help="Show LLM token usage and API-equivalent USD estimates per model/job")
+    p_us.add_argument("job_id", nargs="?", help="Optional job ID for detailed per-model and per-role breakdown")
+    p_us.add_argument("--project", help="Restrict summary or locate job in one project slug")
+    p_us.add_argument("--sync", action="store_true", help="Scan local Claude Code, Codex, and Pi transcripts before reporting")
+    p_us.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_uh = sub.add_parser("usage-hook", help="Internal Stop/SubagentStop hook handler capturing token usage from stdin")
+    p_uh.add_argument("--runtime", choices=("claude",), default="claude")
 
     p_lc = sub.add_parser("list-checks", help="List open/failed manual checks across projects")
     p_lc.add_argument("--project")
@@ -405,6 +415,8 @@ DISPATCH = {
     "open": cmd_open,
     "herdr": cmd_herdr,
     "stats": cmd_stats,
+    "usage": cmd_usage,
+    "usage-hook": cmd_usage_hook,
     "list-checks": cmd_list_checks,
     "init-job": cmd_init_job,
     "plan-route": cmd_plan_route,

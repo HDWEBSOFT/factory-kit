@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X, ExternalLink, Check, AlertTriangle, RefreshCw, Link2 } from 'lucide-react';
-import { api, formatDuration } from '../api/client';
+import { api, formatDuration, formatTokens, formatUsd } from '../api/client';
 import type { HerdrAgentInfo, JobSummary } from '../types';
 import { AgentPanel } from './AgentPanel';
 import { MarkdownView } from './MarkdownView';
+import { UsagePanel } from './UsagePanel';
 
 interface JobDrawerProps {
   job: JobSummary | null;
@@ -13,7 +14,7 @@ interface JobDrawerProps {
   initialTarget?: { tab: DrawerTab; artifact?: string } | null;
 }
 
-export type DrawerTab = 'overview' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'artifacts' | 'checks';
+export type DrawerTab = 'overview' | 'usage' | 'agent' | 'spec' | 'build' | 'reviews' | 'verify' | 'artifacts' | 'checks';
 
 const DRAWER_WIDTH_STORAGE_KEY = 'factory-kit-drawer-width';
 const DEFAULT_DRAWER_WIDTH = 768;
@@ -62,6 +63,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
   const [showLinkInput, setShowLinkInput] = useState<boolean>(false);
   const [linkTaskId, setLinkTaskId] = useState<string>('');
   const [trackerFeedback, setTrackerFeedback] = useState<string | null>(null);
+  const [usageSyncError, setUsageSyncError] = useState<string | null>(null);
   const [drawerWidth, setDrawerWidth] = useState<number>(loadInitialDrawerWidth);
   const [isResizing, setIsResizing] = useState<boolean>(false);
   const justResizedRef = useRef<boolean>(false);
@@ -167,6 +169,17 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     },
   });
 
+  const usageSyncMut = useMutation({
+    mutationFn: () => api.syncJobUsage(job!.project, job!.id),
+    onSuccess: () => {
+      setUsageSyncError(null);
+      void qc.invalidateQueries();
+    },
+    onError: (err) => {
+      setUsageSyncError(err instanceof Error ? err.message : 'Failed to scan transcripts');
+    },
+  });
+
   useEffect(() => {
     setSelectedReview('');
     setSelectedArtifact('');
@@ -176,6 +189,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
     setShowLinkInput(false);
     setLinkTaskId('');
     setTrackerFeedback(null);
+    setUsageSyncError(null);
     if (initialTarget) {
       setTab(initialTarget.tab);
       if (initialTarget.artifact) {
@@ -409,7 +423,7 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
         </div>
 
         <div className="flex flex-wrap gap-1 border-b border-zinc-200 px-5 py-2 text-xs dark:border-zinc-800">
-          {(['overview', 'agent', 'spec', 'build', 'reviews', 'verify', 'artifacts', 'checks'] as const).map((t) => (
+          {(['overview', 'usage', 'agent', 'spec', 'build', 'reviews', 'verify', 'artifacts', 'checks'] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -421,11 +435,15 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
             >
               {t === 'verify'
                 ? 'Verify & Log'
-                : t === 'artifacts'
-                  ? `Artifacts (${detail?.artifacts.length ?? 0})`
-                  : t === 'checks'
-                    ? `Checks (${detail?.checks.length ?? job.total_checks})`
-                    : t}
+                : t === 'usage'
+                  ? detail?.usage_detail?.total_tokens
+                    ? `Usage (${formatUsd(detail.usage_detail.estimated_cost_usd)})`
+                    : 'Usage'
+                  : t === 'artifacts'
+                    ? `Artifacts (${detail?.artifacts.length ?? 0})`
+                    : t === 'checks'
+                      ? `Checks (${detail?.checks.length ?? job.total_checks})`
+                      : t}
               {t === 'agent' && agentNeedsAttention && (
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
               )}
@@ -465,6 +483,27 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                   <div className="mt-1 font-mono text-sm font-semibold tabular-nums">{job.round}</div>
                 </div>
               </div>
+
+              {(detail?.usage_detail?.total_tokens ?? job.usage?.total_tokens ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTab('usage')}
+                  className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-3 py-2 text-left transition hover:border-emerald-300 dark:border-emerald-500/25 dark:bg-emerald-950/20 dark:hover:border-emerald-500/40"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">LLM Usage:</span>
+                    <span className="font-mono text-xs font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {formatTokens(detail?.usage_detail?.total_tokens ?? job.usage?.total_tokens)} tok
+                    </span>
+                    <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                      ~{formatUsd(detail?.usage_detail?.estimated_cost_usd ?? job.usage?.estimated_cost_usd)}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    {(detail?.usage_detail?.models ?? job.usage?.models ?? []).join(', ')} →
+                  </span>
+                </button>
+              )}
 
               <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-1.5 dark:border-zinc-800 dark:bg-zinc-900/40">
                 <div>
@@ -687,6 +726,15 @@ export const JobDrawer: React.FC<JobDrawerProps> = ({ job, onClose, herdrAgents 
                 </div>
               )}
             </div>
+          )}
+
+          {tab === 'usage' && (
+            <UsagePanel
+              usage={detail?.usage_detail}
+              isSyncing={usageSyncMut.isPending}
+              onSync={() => usageSyncMut.mutate()}
+              syncError={usageSyncError}
+            />
           )}
 
           {tab === 'agent' && <AgentPanel job={job} />}

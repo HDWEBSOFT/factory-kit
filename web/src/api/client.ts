@@ -8,6 +8,7 @@ import type {
   JobCheckItem,
   JobDetail,
   JobSummary,
+  JobUsageDetail,
   ProjectSummary,
   ProjectTrackerStatus,
   RemoteMachinesResponse,
@@ -86,6 +87,10 @@ export const api = {
   },
   getJobDetail: (project: string, jobId: string) =>
     fetchJson<JobDetail>(`/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}`),
+  syncJobUsage: (project: string, jobId: string) =>
+    postAuthedJson<JobUsageDetail & { project: string; job_id: string }>(
+      `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/usage/sync`,
+    ),
   getArtifact: (project: string, jobId: string, artifactPath: string) =>
     fetchJson<{ path: string; content: string; size: number; source?: 'disk' | 'db'; truncated?: boolean }>(
       `/api/jobs/${encodeURIComponent(project)}/${encodeURIComponent(jobId)}/artifacts/${artifactPath}`,
@@ -231,4 +236,20 @@ export function formatDuration(seconds: number | null | undefined): string {
   const h = Math.floor(m / 60);
   const remM = m % 60;
   return `${h}h ${remM}m`;
+}
+
+export function formatTokens(count: number | null | undefined): string {
+  if (count === null || count === undefined) return '—';
+  const n = Math.max(0, Math.round(count));
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function formatUsd(amount: number | null | undefined): string {
+  if (amount === null || amount === undefined) return '—';
+  const v = Number(amount);
+  if (!Number.isFinite(v) || v <= 0) return '$0.00';
+  if (v < 0.01) return `$${v.toFixed(4)}`;
+  return `$${v.toFixed(2)}`;
 }

@@ -277,6 +277,34 @@ factory-kit tracker sync --project <slug> --active-only --dry-run
 factory-kit tracker sync --project <slug> --job <job-id>
 ```
 
+## LLM Token Usage & Cost Tracking
+
+`factory-kit` tracks per-job and cross-project LLM token usage and API-equivalent USD cost across **Claude Code**, **Codex CLI**, and **Pi (`hd-agent`)** with zero extra LLM calls:
+
+- **Automatic capture**:
+  - **Claude Code**: `factory-kit install --target claude` registers `Stop` and `SubagentStop` hooks (`factory-kit usage-hook --runtime claude`) to record main-session and subagent (`spec_writer`, `builder`, `principal`, `security`, `uiux`, `e2e`) turns into `factory/jobs/<job-id>/usage.json`.
+  - **Herdr dispatch & workflow milestones**: local `claude` / `codex` / `pi` dispatches and stage transitions (`spec-review`, `review`, `pr-open`, `merged`, `close-round`) scan local transcripts idempotently (deduplicated by message/turn ID and cumulative token deltas).
+- **Exact token breakdown**: separates `input`, `cache_write`, `cache_read`, and `output` tokens per model and role/round, and computes API-equivalent USD cost.
+- **Dashboard & CLI**: shown in each job's **Usage** tab (with a **Scan Transcripts** button), compact board badges, **Analytics** (by model & by project), and `factory-kit usage` / `factory-kit stats`:
+
+```bash
+# Backfill / scan local Claude Code, Codex, and Pi transcripts for all registered jobs
+factory-kit usage --sync
+
+# Inspect one job's breakdown by model and role/round
+factory-kit usage <job-id> --project <slug> [--sync] [--json]
+```
+
+Optional custom model pricing (USD per 1M tokens) can be configured in `~/.factory-kit/config.toml`:
+
+```toml
+[pricing."my-custom-model"]
+input = 2.0
+cache_write = 2.5
+cache_read = 0.2
+output = 10.0
+```
+
 ## Development & Testing
 
 ```bash

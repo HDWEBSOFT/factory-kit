@@ -32,11 +32,12 @@ from factory_kit.daemon import (
     restart_daemon,
     uninstall_daemon,
 )
-from factory_kit.db.models import Job, JobArtifact, JobCheck, Project
+from factory_kit.db.models import Job, JobArtifact, JobCheck, JobTokenUsage, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
 from factory_kit.herdr_mod import herdr_mod_status, install_herdr_mod, uninstall_herdr_mod
 from factory_kit.ingest import ingest_all, ingest_project, sync_projects_from_config
 from factory_kit.search import search_artifacts
+from factory_kit.token_usage.queries import aggregate_usage_stats, summarize_job_usage_compact
 from factory_kit.verify_queue import get_verify_queue_state
 from factory_kit.version import check_remote_versions, get_version_info
 
@@ -253,6 +254,41 @@ def _merge_pretooluse_hook(settings: dict[str, Any], hook_cmd: str) -> tuple[dic
     return settings, True
 
 
+def _merge_usage_hooks(settings: dict[str, Any], usage_hook_cmd: str) -> tuple[dict[str, Any], bool]:
+    hooks = settings.setdefault("hooks", {})
+    changed = False
+    for hook_event in ("SubagentStop", "Stop"):
+        ev_list = hooks.setdefault(hook_event, [])
+        if not isinstance(ev_list, list):
+            ev_list = []
+            hooks[hook_event] = ev_list
+        already = any(
+            isinstance(entry, dict)
+            and any(
+                isinstance(h, dict)
+                and (
+                    "factory-kit usage-hook" in str(h.get("command", ""))
+                    or "factory_kit.cli usage-hook" in str(h.get("command", ""))
+                )
+                for h in (entry.get("hooks") or [])
+            )
+            for entry in ev_list
+        )
+        if not already:
+            ev_list.append(
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": usage_hook_cmd,
+                        }
+                    ]
+                }
+            )
+            changed = True
+    return settings, changed
+
+
 def _install_claude(claude_dir: Path, tmpl_root: Path, hook_cmd: str, dry_run: bool) -> list[dict[str, str]]:
     actions: list[dict[str, str]] = []
     agents_src = tmpl_root / "agents"
@@ -283,8 +319,17 @@ def _install_claude(claude_dir: Path, tmpl_root: Path, hook_cmd: str, dry_run: b
         if raw:
             settings_data = json.loads(raw)
     updated_settings, hook_added = _merge_pretooluse_hook(settings_data, hook_cmd)
+    usage_hook_cmd = (
+        hook_cmd.replace(" guard", " usage-hook --runtime claude", 1)
+        if " guard" in hook_cmd
+        else "factory-kit usage-hook --runtime claude"
+    )
+    updated_settings, usage_hooks_added = _merge_usage_hooks(updated_settings, usage_hook_cmd)
     if hook_added:
         actions.append({"kind": "hook", "dst": str(settings_path), "command": hook_cmd})
+    if usage_hooks_added:
+        actions.append({"kind": "usage-hook", "dst": str(settings_path), "command": usage_hook_cmd})
+    if hook_added or usage_hooks_added:
         if not dry_run:
             settings_path.parent.mkdir(parents=True, exist_ok=True)
             if settings_path.exists():
@@ -570,8 +615,9 @@ def cmd_stats(args: argparse.Namespace) -> int:
             q = q.where(Project.slug == args.project)
         rows = session.execute(q.order_by(Project.slug, Job.job_key)).all()
 
+        job_ids = [j.id for j, _ in rows]
         checks_map: dict[int, int] = {}
-        for job_id in [j.id for j, _ in rows]:
+        for job_id in job_ids:
             cnt = len(
                 session.execute(
                     select(JobCheck.id).where(JobCheck.job_id == job_id, JobCheck.status.in_(("open", "failed")))
@@ -580,6 +626,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
                 .all()
             )
             checks_map[job_id] = cnt
+
+        usage_by_job: dict[int, list[JobTokenUsage]] = {jid: [] for jid in job_ids}
+        if job_ids:
+            for urow in session.execute(select(JobTokenUsage).where(JobTokenUsage.job_id.in_(job_ids))).scalars().all():
+                usage_by_job.setdefault(urow.job_id, []).append(urow)
+        usage_agg = aggregate_usage_stats(session, project=args.project)
 
         out_rows = [
             {
@@ -594,20 +646,28 @@ def cmd_stats(args: argparse.Namespace) -> int:
                 "wait_seconds": j.wait_seconds,
                 "skipped_gates": json.loads(j.skipped_gates_json),
                 "open_checks": checks_map.get(j.id, 0),
+                "usage": summarize_job_usage_compact(usage_by_job.get(j.id, [])),
                 "pr": j.pr_url,
             }
             for j, p in rows
         ]
 
     if args.json:
-        print(json.dumps({"total_jobs": len(out_rows), "jobs": out_rows}, indent=2))
+        print(json.dumps({"total_jobs": len(out_rows), "usage": usage_agg, "jobs": out_rows}, indent=2))
         return 0
 
     if not out_rows:
         print("No jobs registered. Run `factory-kit register <repo>` or `factory-kit init`.")
         return 0
 
-    print(f"Factory Kit stats: {len(out_rows)} job(s)")
+    from factory_kit.cli.usage_cmds import format_tokens, format_usd
+
+    usage_hdr = (
+        f" | llm={format_tokens(usage_agg['total_tokens'])} tok (~{format_usd(usage_agg['estimated_cost_usd'])})"
+        if usage_agg["total_tokens"] > 0
+        else ""
+    )
+    print(f"Factory Kit stats: {len(out_rows)} job(s){usage_hdr}")
     for r in out_rows:
         dur = (
             f"active={_format_duration(r['active_seconds'])} (wait={_format_duration(r['wait_seconds'])})"
@@ -616,10 +676,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
         )
         draft = " [DRAFT]" if r["draft_pr"] else ""
         ver = f" | verify={r['verify_status']}" if r["verify_status"] else ""
+        u = r.get("usage")
+        usg = f" | llm={format_tokens(u['total_tokens'])} (~{format_usd(u['estimated_cost_usd'])})" if u else ""
         pr = f" {r['pr']}" if r["pr"] else ""
         print(
             f"  [{r['project']}] {r['id']} | stage={r['stage']}{draft} | rounds={r['round']} | "
-            f"decision={r['decision'] or '-'}{ver} | {dur} | open_checks={r['open_checks']}{pr}"
+            f"decision={r['decision'] or '-'}{ver} | {dur}{usg} | open_checks={r['open_checks']}{pr}"
         )
     return 0
 

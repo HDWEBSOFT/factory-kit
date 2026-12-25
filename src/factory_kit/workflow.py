@@ -409,6 +409,13 @@ def workflow_transition(
         note=str(updated.get("note") or ""),
         pr_url=updated.get("pr"),
     )
+    if stage in ("spec-review", "review", "pr-open", "merged"):
+        try:
+            from factory_kit.token_usage.store import collect_for_job
+
+            collect_for_job(root, job_id)
+        except Exception:
+            pass
     sync_repo_to_db(root)
     maybe_auto_sync_job(root, job_id, stage)
 
@@ -465,6 +472,12 @@ def workflow_close_round(root: Path, job_id: str, head_sha: str | None = None) -
 
     updated = store.update_job(job_id, mutate)
     store.emit_event(job_id, "round.closed", {"round": updated.get("round"), "reviews": updated.get("reviews")})
+    try:
+        from factory_kit.token_usage.store import collect_for_job
+
+        collect_for_job(root, job_id)
+    except Exception:
+        pass
     sync_repo_to_db(root)
     return {"id": updated["id"], "round": updated.get("round"), "history_len": len(updated["history"])}
 

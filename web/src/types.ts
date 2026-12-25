@@ -152,6 +152,95 @@ export interface JobAgentResponse {
   available_agents: HerdrAgentInfo[];
 }
 
+export interface JobUsageCompact {
+  total_tokens: number;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  models: string[];
+  runtimes: string[];
+}
+
+export interface UsageByModelEntry {
+  model: string;
+  runtime: string;
+  provider?: string;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  turn_count: number;
+  estimated_cost_usd: number;
+  pricing_source?: string;
+}
+
+export interface UsageByRoleEntry {
+  role: string;
+  round: number;
+  runtime: string;
+  model: string;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  turn_count: number;
+  estimated_cost_usd: number;
+}
+
+export interface UsageByRuntimeEntry {
+  runtime: string;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  turn_count: number;
+  estimated_cost_usd: number;
+}
+
+export interface JobUsageDetail {
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  turn_count: number;
+  estimated_cost_usd: number;
+  unpriced_models: string[];
+  models: string[];
+  runtimes: string[];
+  by_model: UsageByModelEntry[];
+  by_role: UsageByRoleEntry[];
+  by_runtime: UsageByRuntimeEntry[];
+}
+
+export interface UsageStatsSummary {
+  tracked_jobs: number;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  turn_count: number;
+  estimated_cost_usd: number;
+  avg_cost_per_tracked_job: number | null;
+  avg_tokens_per_tracked_job: number | null;
+  unpriced_models: string[];
+  by_model: UsageByModelEntry[];
+  by_runtime: UsageByRuntimeEntry[];
+}
+
 export interface JobSummary {
   project: string;
   project_name: string;
@@ -181,6 +270,7 @@ export interface JobSummary {
   history: Array<{ round: number; reviews: Record<string, string>; head_sha?: string }>;
   runtime: JobRuntime | null;
   tracker?: JobTrackerInfo | null;
+  usage?: JobUsageCompact | null;
   open_checks: number;
   total_checks: number;
   started_at: string | null;
@@ -226,6 +316,7 @@ export interface JobDetail extends JobSummary {
     data: Record<string, unknown>;
   }>;
   artifacts: string[];
+  usage_detail?: JobUsageDetail;
   tracker_config?: ProjectTrackerStatus;
 }
 
@@ -237,6 +328,7 @@ export interface StatsResponse {
   avg_verify_seconds: number | null;
   escalated_jobs: number;
   open_checks: number;
+  usage?: UsageStatsSummary;
   by_project: Array<{
     slug: string;
     name: string;
@@ -247,6 +339,9 @@ export interface StatsResponse {
     escalated: number;
     avg_active_seconds: number | null;
     avg_verify_seconds: number | null;
+    tracked_usage_jobs?: number;
+    total_tokens?: number;
+    estimated_cost_usd?: number;
   }>;
   escalation_triggers: Array<{ trigger: string; count: number }>;
 }

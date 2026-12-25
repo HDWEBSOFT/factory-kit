@@ -1209,6 +1209,33 @@ def dispatch_role(
                 exec_remote(hc_machine, ["rm", "-rf", remote_stage], timeout=15.0)
 
     duration_s = max(0, int(round(time.monotonic() - started_mono)))
+    finished_at = utc_now_iso()
+
+    # Best-effort local token usage collection for Claude / Codex / Pi workers
+    usage_summary: dict[str, Any] | None = None
+    if not machine and role_plan["kind"] in ("claude", "codex", "pi"):
+        try:
+            from factory_kit.token_usage.store import collect_for_dispatch
+
+            usage_payload = collect_for_dispatch(
+                resolved_root,
+                job_id,
+                runtime_kind=str(role_plan["kind"]),
+                role=norm_role,
+                round_num=eff_round,
+                cwd=cwd,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+            if usage_payload.get("summary", {}).get("total_tokens", 0) > 0:
+                usage_summary = {
+                    "total_tokens": usage_payload["summary"]["total_tokens"],
+                    "estimated_cost_usd": usage_payload["summary"]["estimated_cost_usd"],
+                    "models": usage_payload["summary"]["models"],
+                }
+        except Exception:
+            pass
+
     entry: dict[str, Any] = {
         "role": norm_role,
         "round": eff_round,
@@ -1222,9 +1249,11 @@ def dispatch_role(
         "slot": slot_used,
         "duration_s": duration_s,
         "started_at": started_at,
-        "finished_at": utc_now_iso(),
+        "finished_at": finished_at,
         "output_path": str(target_output),
     }
+    if usage_summary is not None:
+        entry["usage"] = usage_summary
     if commits_pulled is not None:
         entry["commits_pulled"] = commits_pulled
     if final_error:
@@ -1255,6 +1284,8 @@ def dispatch_role(
         "output_path": str(target_output),
         "sentinel_path": str(sentinel_path),
     }
+    if usage_summary is not None:
+        result["usage"] = usage_summary
     if commits_pulled is not None:
         result["commits_pulled"] = commits_pulled
     if final_status == "completed" and norm_role in REVIEW_ROLES:

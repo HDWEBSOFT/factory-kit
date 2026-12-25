@@ -85,6 +85,7 @@ class Job(Base):
     reviews: Mapped[list[JobReview]] = relationship(back_populates="job", cascade="all, delete-orphan")
     checks: Mapped[list[JobCheck]] = relationship(back_populates="job", cascade="all, delete-orphan")
     artifacts: Mapped[list[JobArtifact]] = relationship(back_populates="job", cascade="all, delete-orphan")
+    token_usages: Mapped[list[JobTokenUsage]] = relationship(back_populates="job", cascade="all, delete-orphan")
 
 
 class JobReview(Base):
@@ -157,6 +158,40 @@ class TrackerLink(Base):
     updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
 
     project: Mapped[Project] = relationship(back_populates="tracker_links")
+
+
+class JobTokenUsage(Base):
+    __tablename__ = "job_token_usage"
+    __table_args__ = (
+        UniqueConstraint("job_id", "record_key", name="uq_job_token_usage_job_record_key"),
+        Index("ix_job_token_usage_job_id", "job_id"),
+        Index("ix_job_token_usage_model", "model"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
+    record_key: Mapped[str] = mapped_column(String(400), nullable=False)
+    runtime: Mapped[str] = mapped_column(String(50), nullable=False, default="unknown")
+    model: Mapped[str] = mapped_column(String(150), nullable=False, default="unknown")
+    provider: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    role: Mapped[str] = mapped_column(String(50), nullable=False, default="orchestrator")
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    session_id: Mapped[str] = mapped_column(String(150), nullable=False, default="")
+    agent_id: Mapped[str] = mapped_column(String(150), nullable=False, default="")
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reasoning_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    turn_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    pricing_source: Mapped[str] = mapped_column(String(30), nullable=False, default="unpriced")
+    started_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    finished_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
+
+    job: Mapped[Job] = relationship(back_populates="token_usages")
 
 
 class Event(Base):

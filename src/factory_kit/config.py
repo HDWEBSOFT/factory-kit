@@ -238,6 +238,27 @@ def get_machines_config() -> dict[str, dict[str, Any]]:
     return out
 
 
+def get_pricing_overrides() -> dict[str, dict[str, float]]:
+    """Return optional `[pricing."<model>"]` USD/1M overrides from ~/.factory-kit/config.toml."""
+    cfg = load_global_config()
+    raw = cfg.get("pricing")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for model_key, entry in raw.items():
+        key = str(model_key or "").strip()
+        if not key or not isinstance(entry, dict):
+            continue
+        parsed: dict[str, float] = {}
+        for field in ("input", "cache_write", "cache_read", "output"):
+            val = entry.get(field)
+            if isinstance(val, (int, float)) and float(val) >= 0:
+                parsed[field] = float(val)
+        if "input" in parsed or "output" in parsed:
+            out[key] = parsed
+    return out
+
+
 def save_global_config(cfg: dict[str, Any]) -> Path:
     home = get_home_dir()
     home.mkdir(parents=True, exist_ok=True)

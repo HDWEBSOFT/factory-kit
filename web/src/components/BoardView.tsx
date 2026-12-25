@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ExternalLink, Search, ShieldAlert, CheckCircle2, Clock } from 'lucide-react';
 import type { HerdrAgentInfo, JobSummary, VerifyQueueState } from '../types';
-import { formatDuration } from '../api/client';
+import { formatDuration, formatTokens, formatUsd } from '../api/client';
 
 interface BoardViewProps {
   jobs: JobSummary[];
@@ -152,6 +152,14 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
                   {job.open_checks > 0 && (
                     <span className="text-amber-700 dark:text-amber-300">{job.open_checks} open checks</span>
                   )}
+                  {job.usage && job.usage.total_tokens > 0 && (
+                    <span
+                      title={`LLM tokens (${job.usage.models.join(', ')})`}
+                      className="font-mono text-emerald-700 dark:text-emerald-300"
+                    >
+                      {formatTokens(job.usage.total_tokens)} · ~{formatUsd(job.usage.estimated_cost_usd)}
+                    </span>
+                  )}
                   {(() => {
                     const paneId = job.runtime?.pane_id;
                     const ag = paneId ? agentByPane.get(paneId) : undefined;
@@ -262,6 +270,14 @@ export const BoardView: React.FC<BoardViewProps> = ({ jobs, onSelectJob, herdrAg
                           {job.open_checks > 0 && (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">
                               {job.open_checks} chk
+                            </span>
+                          )}
+                          {job.usage && job.usage.total_tokens > 0 && (
+                            <span
+                              title={`LLM tokens (${job.usage.models.join(', ')})`}
+                              className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                            >
+                              ~{formatUsd(job.usage.estimated_cost_usd)}
                             </span>
                           )}
                           {job.tracker?.url && (

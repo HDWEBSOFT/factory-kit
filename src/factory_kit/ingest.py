@@ -22,7 +22,7 @@ from factory_kit.config import (
     utc_now_iso,
     utc_today_str,
 )
-from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, Project, TrackerLink
+from factory_kit.db.models import Event, Job, JobArtifact, JobCheck, JobReview, JobTokenUsage, Project, TrackerLink
 
 ACTIVE_STAGES = ("spec", "build", "review", "approve")
 WAIT_STAGES = ("spec-review", "needs-human", "pr-open")
@@ -271,6 +271,8 @@ def _ingest_job_artifacts(session: Session, project_root: Path, job_row: Job, no
             stat = resolved.stat()
         except (OSError, ValueError):
             continue
+        if rel_path == "usage.json":
+            continue
 
         size_bytes = int(stat.st_size)
         mtime = float(stat.st_mtime)
@@ -304,6 +306,102 @@ def _ingest_job_artifacts(session: Session, project_root: Path, job_row: Job, no
             current.truncated = truncated
             current.updated_at = now
         upserted += 1
+
+    return upserted
+
+
+def _ingest_job_usage(session: Session, project_root: Path, job_row: Job, now: str) -> int:
+    usage_path = (project_root / "factory" / "jobs" / job_row.job_key / "usage.json").resolve()
+    if not usage_path.exists() or not usage_path.is_file():
+        return 0
+    try:
+        raw = json.loads(usage_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    raw_records = raw.get("records") if isinstance(raw, dict) else None
+    if not isinstance(raw_records, list):
+        return 0
+
+    existing = {
+        row.record_key: row
+        for row in session.execute(select(JobTokenUsage).where(JobTokenUsage.job_id == job_row.id)).scalars().all()
+    }
+    seen_keys: set[str] = set()
+    upserted = 0
+    for rec in raw_records:
+        if not isinstance(rec, dict):
+            continue
+        rkey = str(rec.get("record_key") or "").strip()
+        if not rkey:
+            continue
+        seen_keys.add(rkey)
+        inp = max(0, int(rec.get("input_tokens") or 0))
+        cw = max(0, int(rec.get("cache_write_tokens") or 0))
+        cr = max(0, int(rec.get("cache_read_tokens") or 0))
+        out = max(0, int(rec.get("output_tokens") or 0))
+        reasoning = max(0, int(rec.get("reasoning_tokens") or 0))
+        total = max(0, int(rec.get("total_tokens") or (inp + cw + cr + out)))
+        turns = max(0, int(rec.get("turn_count") or 0))
+        cost = round(float(rec.get("estimated_cost_usd") or 0.0), 6)
+        cur = existing.get(rkey)
+        if cur is None:
+            session.add(
+                JobTokenUsage(
+                    job_id=job_row.id,
+                    record_key=rkey,
+                    runtime=str(rec.get("runtime") or "unknown"),
+                    model=str(rec.get("model") or "unknown"),
+                    provider=str(rec.get("provider") or ""),
+                    role=str(rec.get("role") or "orchestrator"),
+                    round=int(rec.get("round") or 0),
+                    session_id=str(rec.get("session_id") or ""),
+                    agent_id=str(rec.get("agent_id") or ""),
+                    input_tokens=inp,
+                    cache_write_tokens=cw,
+                    cache_read_tokens=cr,
+                    output_tokens=out,
+                    reasoning_tokens=reasoning,
+                    total_tokens=total,
+                    turn_count=turns,
+                    estimated_cost_usd=cost,
+                    pricing_source=str(rec.get("pricing_source") or "unpriced"),
+                    started_at=str(rec["started_at"]) if rec.get("started_at") else None,
+                    finished_at=str(rec["finished_at"]) if rec.get("finished_at") else None,
+                    updated_at=now,
+                )
+            )
+            upserted += 1
+        else:
+            changed = (
+                cur.total_tokens != total
+                or cur.turn_count != turns
+                or abs(float(cur.estimated_cost_usd) - cost) > 1e-9
+                or cur.role != str(rec.get("role") or "orchestrator")
+                or cur.round != int(rec.get("round") or 0)
+            )
+            if changed:
+                cur.runtime = str(rec.get("runtime") or "unknown")
+                cur.model = str(rec.get("model") or "unknown")
+                cur.provider = str(rec.get("provider") or "")
+                cur.role = str(rec.get("role") or "orchestrator")
+                cur.round = int(rec.get("round") or 0)
+                cur.input_tokens = inp
+                cur.cache_write_tokens = cw
+                cur.cache_read_tokens = cr
+                cur.output_tokens = out
+                cur.reasoning_tokens = reasoning
+                cur.total_tokens = total
+                cur.turn_count = turns
+                cur.estimated_cost_usd = cost
+                cur.pricing_source = str(rec.get("pricing_source") or "unpriced")
+                cur.started_at = str(rec["started_at"]) if rec.get("started_at") else None
+                cur.finished_at = str(rec["finished_at"]) if rec.get("finished_at") else None
+                cur.updated_at = now
+                upserted += 1
+
+    for stale_key, stale_row in existing.items():
+        if stale_key not in seen_keys:
+            session.delete(stale_row)
 
     return upserted
 
@@ -505,6 +603,7 @@ def ingest_project(session: Session, project: Project) -> dict[str, Any]:
                     )
                 )
             artifacts_upserted += _ingest_job_artifacts(session, root, job_row, now)
+            _ingest_job_usage(session, root, job_row, now)
             if tracker_obj and tracker_obj.get("provider") and tracker_obj.get("external_id"):
                 _seed_tracker_link_from_metadata(
                     session,
