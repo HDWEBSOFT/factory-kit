@@ -209,7 +209,7 @@ def test_run_python_ts_verify_affected_vs_full_and_verify_suite_cli(tmp_path: Pa
                 )
         return CmdResult(returncode=0, stdout="", stderr="", timed_out=False)
 
-    monkeypatch.setattr("factory_kit.adapters.verify.run_cmd", fake_run_cmd)
+    monkeypatch.setattr("factory_kit.adapters.verify.runner.run_cmd", fake_run_cmd)
     monkeypatch.setattr("factory_kit.workflow.sync_repo_to_db", lambda _r: None)
 
     # 1. Default scope from factory/config.json -> affected (both backend pytest targets & frontend vitest related)
@@ -258,8 +258,8 @@ def test_run_python_ts_verify_affected_vs_full_and_verify_suite_cli(tmp_path: Pa
         return {"job_id": kwargs["job_id"], "status": "PASS", "scope": "full", "machine": kwargs["machine_id"]}
 
     with (
-        patch("factory_kit.cli.check_remote_machine", return_value={"online": True, "hc_machine": "hd-ai"}),
-        patch("factory_kit.cli.run_remote_verify", side_effect=fake_remote_verify),
+        patch("factory_kit.cli.verify_cmds.check_remote_machine", return_value={"online": True, "hc_machine": "hd-ai"}),
+        patch("factory_kit.cli.verify_cmds.run_remote_verify", side_effect=fake_remote_verify),
     ):
         rc_rem = cli_main(["--root", str(repo), "verify-suite", "--machine", "hd-ai", "--components", "backend"])
     assert rc_rem == 0
@@ -347,7 +347,7 @@ def test_dotnet_affected_discovery_and_verify_suite(tmp_path: Path, monkeypatch:
                 )
         return CmdResult(returncode=0, stdout="", stderr="", timed_out=False)
 
-    monkeypatch.setattr("factory_kit.adapters.verify.run_cmd", fake_run)
+    monkeypatch.setattr("factory_kit.adapters.verify.runner.run_cmd", fake_run)
     monkeypatch.setattr("factory_kit.workflow.sync_repo_to_db", lambda _r: None)
 
     res_aff = run_dotnet_verify(repo, "001-order", repo, base_override="dev")
@@ -456,7 +456,7 @@ def test_node_ts_affected_discovery_and_verify_suite(tmp_path: Path, monkeypatch
                 )
         return CmdResult(returncode=0, stdout="", stderr="", timed_out=False)
 
-    monkeypatch.setattr("factory_kit.adapters.verify.run_cmd", fake_run)
+    monkeypatch.setattr("factory_kit.adapters.verify.runner.run_cmd", fake_run)
     monkeypatch.setattr("factory_kit.workflow.sync_repo_to_db", lambda _r: None)
 
     # Affected run touches ONLY server (skips client completely!) and runs only rbac-check.test.ts with AWS_PROFILE
