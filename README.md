@@ -279,7 +279,7 @@ factory-kit tracker sync --project <slug> --job <job-id>
 
 ## LLM Token Usage & Cost Tracking
 
-`factory-kit` tracks per-job and cross-project LLM token usage and API-equivalent USD cost across **Claude Code**, **Codex CLI**, and **Pi (`hd-agent`)** with zero extra LLM calls:
+`factory-kit` tracks per-job and cross-project LLM token usage and API-equivalent USD cost across **Claude Code**, **Codex CLI**, **Pi (`hd-agent`)**, and **Antigravity CLI (`agy`)** with zero extra LLM calls:
 
 - **Automatic capture**:
   - **Claude Code**: `factory-kit install --target claude` registers `Stop` and `SubagentStop` hooks (`factory-kit usage-hook --runtime claude`) to record main-session and subagent (`spec_writer`, `builder`, `principal`, `security`, `uiux`, `e2e`) turns into `factory/jobs/<job-id>/usage.json`.
@@ -318,6 +318,7 @@ npm --prefix web run build
 
 ## Architecture
 
+- [System Architecture Overview](docs/ARCHITECTURE.md)
 - [Always-On Daemon, Herdr Bridge, Global Verify Queue, and Companion Mod](docs/architecture-daemon-herdr-bridge.md)
 - [Multi-Runtime Role Routing & Remote Execution via Herdr (`hc`)](docs/architecture-multi-runtime-remote.md)
 - [Agent Guide & Tracker Adapter Conventions](AGENTS.md)

@@ -1,6 +1,6 @@
 # Architecture: Multi-Runtime Routing & Remote Execution (Phase 1 + Phase 1.5)
 
-This document specifies the design of `factory-kit`'s opt-in **Multi-Runtime Role Routing** (Phase 1) and **Remote Machine Execution via `herdr-core` (`hc --on <machine>`)** (Phase 1.5), covering both **Remote Agent Dispatch** and **Remote Verify Offloading**.
+This document specifies the design of `factory-kit`'s opt-in **Multi-Runtime Role Routing** (Phase 1) and **Remote Machine Execution via `herdr-core` (`hc --on <machine>`)** (Phase 1.5), covering both **Remote Agent Dispatch** and **Remote Verify Offloading**. For the full system overview, see [System Architecture Overview](ARCHITECTURE.md).
 
 ---
 
@@ -250,11 +250,11 @@ When creating an incremental bundle `<base>..HEAD`, the remote repo must already
 
 | Module | Responsibility |
 | :--- | :--- |
-| `src/factory_kit/config.py` | `[machines.*]` global loader/saver (`get_machines_config()`) + per-project `load_remote_config()`. |
-| `src/factory_kit/adapters/herdr.py` | Remote `hc` primitives: `list_machines()`, `exec_remote()`, `write_remote_file()`, `read_remote_file()`, `remote_path_exists()`. |
-| `src/factory_kit/remote.py` | Incremental `git bundle` create/push/pull, warm worktree preparation, machine online check, remote verify orchestration (`run_remote_verify()`). |
-| `src/factory_kit/adapters/verify.py` | Standalone verify output mode (`standalone_out: Path | None`) writing `verify.md`, `verify.log`, `verify-summary.json` without mutating remote `board.json`. |
-| `src/factory_kit/dispatch.py` | Remote machine preflight, remote context staging, remote `hc run --bg --on`, remote sentinel check, deliverable + builder bundle pull-back. |
+| `src/factory_kit/config/` | `[machines.*]` global loader/saver (`get_machines_config()`) + per-project `load_remote_config()`. |
+| `src/factory_kit/adapters/herdr/` | Remote `hc` primitives: `list_machines()`, `exec_remote()`, `write_remote_file()`, `read_remote_file()`, `write_remote_bytes()`, `read_remote_bytes()`, `remote_path_exists()`. |
+| `src/factory_kit/remote/` | Incremental `git bundle` create/push/pull (`git_sync.py`), warm worktree preparation, machine online check (`machines.py`), remote verify orchestration (`verify.py`). |
+| `src/factory_kit/adapters/verify/` | Standalone verify output mode (`standalone_out: Path | None`) writing `verify.md`, `verify.log`, `verify-summary.json` without mutating remote `board.json`. |
+| `src/factory_kit/dispatch/` | Remote machine preflight (`routing.py`), remote context staging (`brief.py`), remote `hc run --bg --on` + one-shot `agy -p` (`runner.py`), slot locks (`slots.py`). |
 | `src/factory_kit/verify_queue.py` | Optional `machine` scope so remote verify queues isolate slots per machine (`verify-slots/machine-<id>/`). |
-| `src/factory_kit/cli.py` | `--machine` / `--local` / `--standalone-out` on `verify`, plus `factory-kit machines` inspection subcommand. |
+| `src/factory_kit/cli/` | `--machine` / `--local` / `--standalone-out` on `verify` (`verify_cmds.py`), plus `factory-kit machines` (`routing_cmds.py`). |
 | `web/src/types.ts` & `web/src/components/JobDrawer.tsx` | Display remote `machine` badges on Verify summary and Dispatch entries. |

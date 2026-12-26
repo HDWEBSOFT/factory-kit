@@ -1,6 +1,6 @@
 # Agent Instructions — factory-kit
 
-This file guides coding agents working on `factory-kit` itself.
+This file guides coding agents working on `factory-kit` itself. For the end-to-end system map, lifecycle gates, data flow, and trust boundaries, read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Repository Layout
 
@@ -43,7 +43,7 @@ Adapter capability flags on `TrackerAdapter`:
 ### Invariants When Adding or Modifying a Sync Adapter
 
 1. **Preserve user/PM content:** Never overwrite PM-authored descriptions, titles on manually linked tasks, or unrelated comments/updates. Use `merge_managed_block()` for description-based trackers or a dedicated managed update/comment for update-based trackers.
-2. **Idempotency & zero-write no-ops:** `tracker_sync.py` computes a SHA-256 content hash (`last_synced_sha`) and persists links in both `tracker_links` (DB) and repo-local `factory/board.json` + `factory/tracker-links.json` so DB rebuilds never create duplicate remote tickets.
+2. **Idempotency & zero-write no-ops:** `tracker_sync/` computes a SHA-256 content hash (`last_synced_sha`) and persists links in both `tracker_links` (DB) and repo-local `factory/board.json` + `factory/tracker-links.json` so DB rebuilds never create duplicate remote tickets.
 3. **Topology rules:**
    - Multi-slice idea with ADR (`m > 1`): 1 parent task/item for the ADR + 1 subtask/subitem per slice.
    - Single-slice idea with ADR (`1/1`): 1 combined top-level task/item containing both ADR and `spec.md` when `collapse_single_slice` is `true` (default).
@@ -53,7 +53,7 @@ Adapter capability flags on `TrackerAdapter`:
 6. **Registration checklist for a new provider (e.g., Linear, Jira):**
    - Add `<provider>.py` under `src/factory_kit/adapters/tracker/`.
    - Export it in `src/factory_kit/adapters/tracker/__init__.py` and register it in `SUPPORTED_TRACKER_PROVIDERS` + `build_tracker_adapter()` in `registry.py`.
-   - Add its default env var to `default_env_map` in `src/factory_kit/config.py`.
+   - Add its default env var to `default_env_map` in `src/factory_kit/config/secrets.py`.
    - Add provider badge label in `web/src/components/BoardView.tsx` and `src/factory_kit/templates/herdr_mod/main.js`.
    - Add offline `httpx.MockTransport` tests in `tests/test_tracker_<provider>.py` (never make live network calls in pytest).
 

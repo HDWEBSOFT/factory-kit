@@ -1,6 +1,6 @@
 # Architecture: Always-On Daemon, Herdr Bridge, and Global Verify Queue
 
-This document records the architecture of the `factory-kit` local control plane enhancements (Phase 1 + Phase 2):
+This document records the architecture of the `factory-kit` local control plane enhancements (Phase 1 + Phase 2). For the full system overview, see [System Architecture Overview](ARCHITECTURE.md).
 
 1. **Always-on macOS `launchd` daemon** for `factory-kit serve` (`http://127.0.0.1:8787`).
 2. **Optional Herdr integration** supporting **`herdr-core` (`hc` + `herdr-app`)** as the primary backend (with legacy `herdr 0.9.x` fallback) — providing terminal labels/metadata, notifications, and two-way interactive agent control from the web dashboard.
@@ -23,7 +23,7 @@ flowchart LR
     subgraph Daemon["launchd: dev.factory-kit.server (127.0.0.1:8787)"]
         SRV["FastAPI Server<br/>+ watchfiles + SSE"]
         DB["~/.factory-kit/factory.db<br/>(SQLite WAL / Postgres)"]
-        HB["HerdrAdapter<br/>(src/factory_kit/adapters/herdr.py)"]
+        HB["HerdrAdapter<br/>(src/factory_kit/adapters/herdr/)"]
         VQ["Global Verify Queue<br/>(~/.factory-kit/verify-slots/*.lock)"]
         SRV <--> DB
         SRV <--> HB
@@ -52,7 +52,7 @@ flowchart LR
 
 ## 2. Global Configuration (`~/.factory-kit/config.toml`)
 
-`save_global_config()` in `src/factory_kit/config.py` preserves `[server]`, `[herdr]`, and `[verify]` sections alongside `database_url` and `[[projects]]`:
+`save_global_config()` in `src/factory_kit/config/global_cfg.py` preserves `[server]`, `[herdr]`, and `[verify]` sections alongside `database_url` and `[[projects]]`:
 
 ```toml
 [server]
@@ -93,7 +93,7 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
   - `factory-kit daemon logs [--lines 100] [--stream stderr|stdout] [--follow]`
   - `factory-kit open`
 
-### 3.2. Herdr Terminal Labels & Notifications (`src/factory_kit/adapters/herdr.py`)
+### 3.2. Herdr Terminal Labels & Notifications (`src/factory_kit/adapters/herdr/`)
 
 - **Backend auto-detection (`binary = "auto"`):** Prefers `hc` / `herdr-core` (used by `Herdr.app`) and falls back to legacy `herdr 0.9.x` if present.
 - **Context capture:** `workflow_init_job()` and `workflow_transition()` capture `$HC_TERMINAL_ID` (under `herdr-core`) or `HERDR_ENV=1` + `HERDR_PANE_ID` (under legacy `herdr`) into `job["runtime"]`.
@@ -114,7 +114,7 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
 - **`board.json`:** Additive optional `runtime` object on each job entry (`kind`, `session`, `workspace_id`, `tab_id`, `pane_id`, `agent_name`, `updated_at`).
 - **Database (`Job.runtime_json`):** Added via Alembic revision `0002_add_job_runtime_json` and applied idempotently in `init_db()` (`ALTER TABLE jobs ADD COLUMN runtime_json TEXT` if missing) for zero-downtime SQLite upgrades.
 
-### 4.2. Interactive Agent Bridge API (`src/factory_kit/server.py`)
+### 4.2. Interactive Agent Bridge API (`src/factory_kit/server/`)
 
 | Endpoint | Purpose | Protection |
 | :--- | :--- | :--- |
@@ -140,7 +140,7 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
 - Uses non-blocking `fcntl.flock` locks across `~/.factory-kit/verify-slots/slot-0.lock` .. `slot-(N-1).lock` (default `N = 1`).
 - Completely independent of `factory-kit serve`; kernel automatically releases locks if a verify process crashes or is `SIGKILL`ed.
 - `state.json` records active and waiting jobs and prunes dead PIDs on every read/mutation.
-- Wraps `cmd_verify()` in `src/factory_kit/cli.py`, covering built-in verifiers (`dotnet`, `python-ts`, `generic`) as well as repo-local `factory/cli.py` hooks. Pass `--no-queue` to bypass when needed.
+- Wraps `cmd_verify()` in `src/factory_kit/cli/verify_cmds.py`, covering built-in verifiers (`dotnet`, `python-ts`, `node-ts`, `generic`) as well as repo-local `factory/cli.py` hooks. Pass `--no-queue` to bypass when needed.
 
 ## 5. Optional Herdr.app Companion Mod (`gpui-kit`)
 
