@@ -70,7 +70,7 @@ max_concurrent = 1
 queue_poll_ms = 1000
 ```
 
-Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations and hides the Herdr status pill in the dashboard header.
+Setting `[herdr] enabled = false` disables all `hc` / `herdr-app` subprocess invocations and hides the Herdr status pill in the dashboard header.
 
 ---
 
@@ -80,7 +80,7 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
 
 - **Plist:** `~/Library/LaunchAgents/dev.factory-kit.server.plist` (`Label = dev.factory-kit.server`).
 - **Lifecycle:** `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false }`, `ThrottleInterval = 5`.
-- **Environment:** Explicitly exports `PATH` including `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` so `herdr`, `gh`, `git`, `uv`, and `node` remain resolvable under `launchd`.
+- **Environment:** Explicitly exports `PATH` including `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` so `hc`, `herdr-app`, `gh`, `git`, `uv`, and `node` remain resolvable under `launchd`.
 - **Logs:** `~/.factory-kit/logs/server.stdout.log` and `server.stderr.log`.
 - **CLI commands:**
   - `factory-kit daemon install [--host 127.0.0.1] [--port 8787] [--database-url ...]`
@@ -115,8 +115,8 @@ Setting `[herdr] enabled = false` disables all `herdr` subprocess invocations an
 | `GET /api/herdr/status` | Herdr reachability (`enabled`, `available`, `version`, `agents`) | Read-only (2s cache) |
 | `GET /api/verify-queue` | Active & queued cross-repo verify slots | Read-only |
 | `GET /api/jobs/{project}/{job}/agent` | Resolved binding (`bound` / `inferred` / `unbound`) + live status + candidate panes | Read-only |
-| `GET /api/jobs/{project}/{job}/agent/stream` | SSE terminal snapshot stream (`herdr agent read`, 1.5s poll, diff-hashed) | Read-only, bound pane only |
-| `POST /api/jobs/{project}/{job}/agent/bind` | Bind or unbind `pane_id` in `board.json` + DB + Herdr metadata | Host + Origin + `X-Factory-Token` |
+| `GET /api/jobs/{project}/{job}/agent/stream` | SSE terminal snapshot stream (`hc read`, 1.5s poll, diff-hashed) | Read-only, bound pane only |
+| `POST /api/jobs/{project}/{job}/agent/bind` | Bind or unbind `pane_id` in `board.json` + DB + `hc label` | Host + Origin + `X-Factory-Token` |
 | `POST /api/jobs/{project}/{job}/agent/prompt` | Submit prompt (`409 agent_blocked` if blocked, `409 agent_working` unless `force=true`) | Host + Origin + `X-Factory-Token` |
 | `POST /api/jobs/{project}/{job}/agent/keys` | Send allowlisted keypresses (`y`, `n`, `enter`, `esc`, `tab`, `space`, arrows, `1`–`9`, `ctrl+c`) | Host + Origin + `X-Factory-Token` |
 | `POST /api/jobs/{project}/{job}/agent/focus` | Focus the bound pane in Herdr | Host + Origin + `X-Factory-Token` |
