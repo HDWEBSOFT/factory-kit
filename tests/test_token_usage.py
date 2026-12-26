@@ -12,12 +12,17 @@ from factory_kit.cli.setup_cmds import _merge_usage_hooks
 from factory_kit.db.session import create_db_engine, init_db, session_scope
 from factory_kit.ingest import ingest_all
 from factory_kit.server import create_app
-from factory_kit.token_usage.claude import encode_claude_project_dir, parse_claude_transcript
+from factory_kit.token_usage.claude import (
+    encode_claude_project_dir,
+    infer_claude_transcript_meta,
+    parse_claude_transcript,
+)
 from factory_kit.token_usage.codex import parse_codex_rollout
 from factory_kit.token_usage.hooks import process_usage_hook_payload
+from factory_kit.token_usage.models import UsageRecord
 from factory_kit.token_usage.pi import encode_pi_session_dir, parse_pi_session
 from factory_kit.token_usage.pricing import estimate_cost_usd
-from factory_kit.token_usage.store import collect_for_job
+from factory_kit.token_usage.store import collect_for_job, upsert_job_usage_records
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
@@ -849,3 +854,370 @@ def test_multi_job_main_session_splits_turns_without_double_counting(tmp_path: P
     assert r19["summary"]["total_tokens"] == 1900
     # 020 gets m2 (3400) + a20 (770) = 4170
     assert r20["summary"]["total_tokens"] == 4170
+
+
+def test_spec_writer_with_precedent_build_and_round_refs_never_duplicates(tmp_path: Path, monkeypatch):
+    """Regression test: spec_writer citing build.md / round-2 in Context must not be duplicated as builder."""
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / "fk_home"))
+    repo = tmp_path / "repo"
+    (repo / "factory" / "jobs" / "086-erase-originals").mkdir(parents=True)
+    (repo / "factory" / "board.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "086-erase-originals",
+                        "title": "Erase originals",
+                        "stage": "spec-review",
+                        "round": 0,
+                        "worktree": ".worktrees/086-erase-originals",
+                        "started_at": "2026-12-26T21:52:00Z",
+                        "updated": "2026-12-26T21:56:00Z",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    claude_root = tmp_path / "claude_projects"
+    pdir = claude_root / encode_claude_project_dir(repo)
+    sub_jsonl = _write_jsonl(
+        pdir / "sess-86" / "subagents" / "agent-a906.jsonl",
+        [
+            {
+                "type": "user",
+                "cwd": str(repo),
+                "sessionId": "sess-86",
+                "agentId": "a906",
+                "message": {
+                    "role": "user",
+                    "content": (
+                        f"ROOT: {repo}\n"
+                        f"JOB: {repo}/factory/jobs/086-erase-originals\n"
+                        "Feature request: JOB/feature.md. Write JOB/spec.md.\n\n"
+                        "Context (paths relative to ROOT/factory):\n"
+                        "- Closest precedent: jobs/080-old (spec.md, build.md, round-1/review-security.md).\n"
+                        "- Evidence: jobs/074-old/round-2/verify-attempt-2.md."
+                    ),
+                },
+            },
+            {
+                "type": "assistant",
+                "cwd": str(repo),
+                "sessionId": "sess-86",
+                "agentId": "a906",
+                "timestamp": "2026-12-26T21:54:00Z",
+                "message": {
+                    "id": "m-spec-1",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "usage": {
+                        "input_tokens": 16,
+                        "cache_creation_input_tokens": 10000,
+                        "cache_read_input_tokens": 50000,
+                        "output_tokens": 2000,
+                    },
+                },
+            },
+        ],
+    )
+    # Claude Code writes sibling agent-<id>.meta.json with exact agentType
+    sub_jsonl.with_suffix(".meta.json").write_text(
+        json.dumps({"agentType": "factory-spec-writer", "description": "Write spec for job 086"}),
+        encoding="utf-8",
+    )
+
+    # 1. SubagentStop hook fires first
+    hook_res = process_usage_hook_payload(
+        {
+            "cwd": str(repo),
+            "session_id": "sess-86",
+            "agent_type": "factory-spec-writer",
+            "agent_transcript_path": str(sub_jsonl),
+        }
+    )
+    assert hook_res["recorded"] is True
+    assert hook_res["role"] == "spec_writer"
+    assert hook_res["round"] == 0
+    assert hook_res["total_tokens"] == 62016
+
+    # 2. Transition to spec-review runs collect_for_job() -> must stay 1 record, spec_writer R0
+    collected = collect_for_job(
+        repo,
+        "086-erase-originals",
+        claude_projects_dir=claude_root,
+        codex_sessions_dir=tmp_path / "nc",
+        pi_sessions_dir=tmp_path / "np",
+    )
+    assert len(collected["records"]) == 1
+    assert collected["records"][0]["role"] == "spec_writer"
+    assert collected["records"][0]["round"] == 0
+    assert collected["summary"]["total_tokens"] == 62016
+    assert [r["role"] for r in collected["summary"]["by_role"]] == ["spec_writer"]
+
+
+def test_prompt_fallback_without_meta_json_prioritizes_deliverable_and_own_round(tmp_path: Path):
+    """Even without sibling .meta.json, prompt directives beat precedent paths in Context/Background."""
+    spec_path = _write_jsonl(
+        tmp_path / "agent-spec.jsonl",
+        [
+            {
+                "type": "user",
+                "sessionId": "s1",
+                "agentId": "a-spec",
+                "message": {
+                    "role": "user",
+                    "content": (
+                        "ROOT: /repo\n"
+                        "JOB: /repo/factory/jobs/087-flaky-tests\n"
+                        "Feature request: JOB/feature.md. Write JOB/spec.md.\n\n"
+                        "Context:\n"
+                        "- Evidence: jobs/074-node/build.md and jobs/074-node/round-2/verify-attempt-2.md.\n"
+                        "- Precedent: jobs/083-wallet/round-1/review-security.md."
+                    ),
+                },
+            }
+        ],
+    )
+    spec_meta = infer_claude_transcript_meta(spec_path, known_jobs={"087-flaky-tests", "074-node", "083-wallet"})
+    assert spec_meta["owner_job_id"] == "087-flaky-tests"
+    assert spec_meta["inferred_role"] == "spec_writer"
+    assert spec_meta["inferred_round"] == 0
+
+    builder_r2_path = _write_jsonl(
+        tmp_path / "agent-builder-r2.jsonl",
+        [
+            {
+                "type": "user",
+                "sessionId": "s1",
+                "agentId": "a-b2",
+                "message": {
+                    "role": "user",
+                    "content": (
+                        "ROOT = /repo\n"
+                        "JOB = /repo/factory/jobs/085-wallet-limits\n"
+                        "Round 2 (owner rework).\n"
+                        "Background: JOB/round-1/review-security.md S1 and S2, JOB/spec.md, JOB/build.md.\n"
+                        "Update JOB/build.md for round 2."
+                    ),
+                },
+            }
+        ],
+    )
+    b2_meta = infer_claude_transcript_meta(builder_r2_path, known_jobs={"085-wallet-limits"})
+    assert b2_meta["owner_job_id"] == "085-wallet-limits"
+    assert b2_meta["inferred_role"] == "builder"
+    assert b2_meta["inferred_round"] == 2
+
+    sec_r2_path = _write_jsonl(
+        tmp_path / "agent-sec-r2.jsonl",
+        [
+            {
+                "type": "user",
+                "sessionId": "s1",
+                "agentId": "a-sec2",
+                "message": {
+                    "role": "user",
+                    "content": (
+                        "ROOT: /repo\n"
+                        "JOB: /repo/factory/jobs/085-wallet-limits\n"
+                        "Write factory/jobs/085-wallet-limits/round-2/review-security.md.\n"
+                        "Precedent: jobs/083-old/round-1/review-security.md."
+                    ),
+                },
+            }
+        ],
+    )
+    sec_meta = infer_claude_transcript_meta(sec_r2_path, known_jobs={"085-wallet-limits", "083-old"})
+    assert sec_meta["owner_job_id"] == "085-wallet-limits"
+    assert sec_meta["inferred_role"] == "security"
+    assert sec_meta["inferred_round"] == 2
+
+
+def test_upsert_deduplicates_execution_identity_self_heals_and_keeps_codex_round(tmp_path: Path, monkeypatch):
+    """One (runtime, session_id, agent_id, model) never double-counts across roles or rounds."""
+    monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / "fk_home"))
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "090-dedup"
+    wt.mkdir(parents=True)
+    job_dir = repo / "factory" / "jobs" / "090-dedup"
+    job_dir.mkdir(parents=True)
+    (repo / "factory" / "board.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "090-dedup",
+                        "title": "Dedup test",
+                        "stage": "review",
+                        "round": 1,
+                        "worktree": ".worktrees/090-dedup",
+                        "started_at": "2026-12-26T20:00:00Z",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed a pre-existing stale duplicate (builder + spec_writer for the same agent_id)
+    (job_dir / "usage.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "job_id": "090-dedup",
+                "records": [
+                    {
+                        "record_key": "claude|sess-1|a906|builder|0|claude-opus-5-6",
+                        "runtime": "claude",
+                        "model": "claude-opus-5-6",
+                        "provider": "anthropic",
+                        "role": "builder",
+                        "round": 0,
+                        "session_id": "sess-1",
+                        "agent_id": "a906",
+                        "input_tokens": 1000,
+                        "output_tokens": 500,
+                        "total_tokens": 1500,
+                        "turn_count": 2,
+                        "estimated_cost_usd": 0.02,
+                    },
+                    {
+                        "record_key": "claude|sess-1|a906|spec_writer|0|claude-opus-5-6",
+                        "runtime": "claude",
+                        "model": "claude-opus-5-6",
+                        "provider": "anthropic",
+                        "role": "spec_writer",
+                        "round": 0,
+                        "session_id": "sess-1",
+                        "agent_id": "a906",
+                        "input_tokens": 1000,
+                        "output_tokens": 500,
+                        "total_tokens": 1500,
+                        "turn_count": 2,
+                        "estimated_cost_usd": 0.02,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Re-upserting the true spec_writer record self-heals and drops the phantom builder record
+    healed = upsert_job_usage_records(
+        repo,
+        "090-dedup",
+        [
+            UsageRecord(
+                record_key="claude|sess-1|a906|spec_writer|0|claude-opus-5-6",
+                runtime="claude",
+                model="claude-opus-5-6",
+                provider="anthropic",
+                role="spec_writer",
+                round=0,
+                session_id="sess-1",
+                agent_id="a906",
+                input_tokens=1000,
+                output_tokens=500,
+                turn_count=2,
+                estimated_cost_usd=0.02,
+            )
+        ],
+    )
+    assert len(healed["records"]) == 1
+    assert healed["records"][0]["role"] == "spec_writer"
+    assert healed["summary"]["total_tokens"] == 1500
+
+    # 2. A heuristic mismatch for the same agent_id must NOT create a duplicate or clobber spec_writer
+    after_mismatch = upsert_job_usage_records(
+        repo,
+        "090-dedup",
+        [
+            UsageRecord(
+                record_key="claude|sess-1|a906|security|1|claude-opus-5-6",
+                runtime="claude",
+                model="claude-opus-5-6",
+                provider="anthropic",
+                role="security",
+                round=1,
+                session_id="sess-1",
+                agent_id="a906",
+                input_tokens=1000,
+                output_tokens=500,
+                turn_count=2,
+                estimated_cost_usd=0.02,
+            )
+        ],
+        prefer_new_metadata=False,
+    )
+    assert len(after_mismatch["records"]) == 1
+    assert after_mismatch["records"][0]["role"] == "spec_writer"
+    assert after_mismatch["records"][0]["round"] == 0
+
+    # 3. Codex worktree session scanned at round 1 then again after job moves to round 2 stays 1 record (R1)
+    codex_root = tmp_path / "codex_sessions"
+    _write_jsonl(
+        codex_root / "2026" / "12" / "26" / "rollout-90.jsonl",
+        [
+            {"type": "session_meta", "payload": {"id": "cx-90", "cwd": str(wt)}},
+            {"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T20:10:00Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 5000,
+                            "cached_input_tokens": 1000,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 400,
+                            "reasoning_output_tokens": 0,
+                        }
+                    },
+                },
+            },
+        ],
+    )
+    r1 = collect_for_job(
+        repo,
+        "090-dedup",
+        claude_projects_dir=tmp_path / "nc",
+        codex_sessions_dir=codex_root,
+        pi_sessions_dir=tmp_path / "np",
+    )
+    codex_recs_r1 = [r for r in r1["records"] if r["runtime"] == "codex"]
+    assert len(codex_recs_r1) == 1
+    assert codex_recs_r1[0]["round"] == 1
+    assert codex_recs_r1[0]["total_tokens"] == 5400
+
+    # Advance board to round 2 and re-collect
+    (repo / "factory" / "board.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "090-dedup",
+                        "title": "Dedup test",
+                        "stage": "review",
+                        "round": 2,
+                        "worktree": ".worktrees/090-dedup",
+                        "started_at": "2026-12-26T20:00:00Z",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    r2 = collect_for_job(
+        repo,
+        "090-dedup",
+        claude_projects_dir=tmp_path / "nc",
+        codex_sessions_dir=codex_root,
+        pi_sessions_dir=tmp_path / "np",
+    )
+    codex_recs_r2 = [r for r in r2["records"] if r["runtime"] == "codex"]
+    assert len(codex_recs_r2) == 1
+    assert codex_recs_r2[0]["round"] == 1
+    assert codex_recs_r2[0]["total_tokens"] == 5400

@@ -78,14 +78,71 @@ def read_job_usage_file(root: Path, job_id: str) -> dict[str, Any]:
     }
 
 
+def _usage_slice_identity(rec: UsageRecord) -> tuple[str, str, str, str] | None:
+    """Unique identity of one runtime/session/subagent/model execution inside a job."""
+    if not rec.session_id:
+        return None
+    return (rec.runtime, rec.session_id, rec.agent_id, rec.model)
+
+
+def _is_fuller_snapshot(new: UsageRecord, prev: UsageRecord) -> bool:
+    return (
+        new.total_tokens > prev.total_tokens
+        or new.turn_count > prev.turn_count
+        or (
+            new.total_tokens == prev.total_tokens
+            and new.estimated_cost_usd != prev.estimated_cost_usd
+        )
+    )
+
+
+def _with_metadata_from(counts_src: UsageRecord, meta_src: UsageRecord) -> UsageRecord:
+    return UsageRecord(
+        record_key=meta_src.record_key,
+        runtime=counts_src.runtime,
+        model=counts_src.model,
+        provider=counts_src.provider or meta_src.provider,
+        role=meta_src.role,
+        round=meta_src.round,
+        session_id=counts_src.session_id,
+        agent_id=counts_src.agent_id,
+        input_tokens=counts_src.input_tokens,
+        cache_write_tokens=counts_src.cache_write_tokens,
+        cache_read_tokens=counts_src.cache_read_tokens,
+        output_tokens=counts_src.output_tokens,
+        reasoning_tokens=counts_src.reasoning_tokens,
+        turn_count=counts_src.turn_count,
+        estimated_cost_usd=counts_src.estimated_cost_usd,
+        pricing_source=counts_src.pricing_source,
+        reported_cost_usd=counts_src.reported_cost_usd,
+        started_at=counts_src.started_at or meta_src.started_at,
+        finished_at=counts_src.finished_at or meta_src.finished_at,
+    )
+
+
+def _pick_best_existing_key(keys: list[str], by_key: dict[str, UsageRecord]) -> str:
+    def _rank(k: str) -> tuple[int, int, int, int, str]:
+        r = by_key[k]
+        specific_role = 1 if r.role != "subagent" else 0
+        valid_round = 0 if (r.role in ("spec_writer", "orchestrator") and r.round != 0) else 1
+        return (specific_role, valid_round, r.total_tokens, r.turn_count, k)
+
+    return max(keys, key=_rank)
+
+
 def upsert_job_usage_records(
     root: Path,
     job_id: str,
     new_records: list[UsageRecord],
     *,
     replace: bool = False,
+    prefer_new_metadata: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently merge (or cleanly replace) records in `factory/jobs/<job-id>/usage.json`."""
+    """Idempotently merge (or cleanly replace) records in `factory/jobs/<job-id>/usage.json`.
+
+    Enforces that a single `(runtime, session_id, agent_id, model)` execution is never
+    double-counted under multiple roles or rounds inside the same job.
+    """
     path = usage_file_path(root, job_id)
     now = utc_now_iso()
     with _usage_lock(path):
@@ -105,22 +162,54 @@ def upsert_job_usage_records(
         for rec in new_records:
             if not rec.record_key or rec.total_tokens <= 0:
                 continue
+
+            ident = _usage_slice_identity(rec)
+            matching_keys = (
+                [k for k, v in by_key.items() if _usage_slice_identity(v) == ident]
+                if ident is not None
+                else []
+            )
+
             prev = by_key.get(rec.record_key)
-            if prev is None:
-                by_key[rec.record_key] = rec
-                changed = True
+            if prev is not None:
+                # Self-heal any stale duplicate entries sharing the same execution identity.
+                for other_key in matching_keys:
+                    if other_key != rec.record_key:
+                        del by_key[other_key]
+                        changed = True
+                if _is_fuller_snapshot(rec, prev):
+                    by_key[rec.record_key] = rec
+                    changed = True
                 continue
-            # Keep the fuller/newer snapshot for the same (runtime, session, agent, role, round, model)
-            if (
-                rec.total_tokens > prev.total_tokens
-                or rec.turn_count > prev.turn_count
-                or (
-                    rec.total_tokens == prev.total_tokens
-                    and rec.estimated_cost_usd != prev.estimated_cost_usd
+
+            if matching_keys:
+                best_key = _pick_best_existing_key(matching_keys, by_key)
+                for other_key in matching_keys:
+                    if other_key != best_key:
+                        del by_key[other_key]
+                        changed = True
+                prev = by_key[best_key]
+                replace_meta = (
+                    prefer_new_metadata
+                    or (prev.role == "subagent" and rec.role != "subagent")
+                    or (
+                        prev.role in ("spec_writer", "orchestrator")
+                        and prev.round != 0
+                        and rec.role == prev.role
+                        and rec.round == 0
+                    )
                 )
-            ):
-                by_key[rec.record_key] = rec
-                changed = True
+                if replace_meta:
+                    del by_key[best_key]
+                    by_key[rec.record_key] = rec if _is_fuller_snapshot(rec, prev) or rec.total_tokens == prev.total_tokens else _with_metadata_from(prev, rec)
+                    changed = True
+                elif _is_fuller_snapshot(rec, prev):
+                    by_key[best_key] = _with_metadata_from(rec, prev)
+                    changed = True
+                continue
+
+            by_key[rec.record_key] = rec
+            changed = True
 
         ordered = [by_key[k] for k in sorted(by_key.keys())]
         summary = summarize_records(ordered)
@@ -218,7 +307,7 @@ def collect_for_dispatch(
             )
         )
 
-    return upsert_job_usage_records(root, job_id, collected_records)
+    return upsert_job_usage_records(root, job_id, collected_records, prefer_new_metadata=True)
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
@@ -326,7 +415,7 @@ def record_agy_dispatch_usage(
         started_at=started_at,
         finished_at=finished_at,
     )
-    return upsert_job_usage_records(root, job_id, [rec], replace=False)
+    return upsert_job_usage_records(root, job_id, [rec], replace=False, prefer_new_metadata=True)
 
 
 def _read_board_context(root: Path, job_id: str) -> tuple[dict[str, Any] | None, frozenset[str]]:
@@ -381,7 +470,7 @@ def collect_for_job(
             continue
         d_kind = str(disp.get("kind") or "").lower()
         d_role = normalize_usage_role(disp.get("role"))
-        d_round = int(disp.get("round") or 0)
+        d_round = 0 if d_role in ("spec_writer", "orchestrator") else int(disp.get("round") or 0)
         d_cwd = resolved_root if d_role == "spec_writer" else wt_path
         d_since, d_until = _pad_window(disp.get("started_at"), disp.get("finished_at"))
         if d_kind == "claude":
@@ -451,11 +540,10 @@ def collect_for_job(
             ]
             if not unclaimed:
                 continue
-            rnd = (
-                inferred_rnd
-                if inferred_rnd > 0
-                else (0 if eff_role in ("spec_writer", "orchestrator") else default_round)
-            )
+            if eff_role in ("spec_writer", "orchestrator"):
+                rnd = 0
+            else:
+                rnd = inferred_rnd if inferred_rnd > 0 else default_round
             records.extend(
                 aggregate_turns_to_records(
                     unclaimed,

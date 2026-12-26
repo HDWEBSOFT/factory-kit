@@ -17,35 +17,30 @@ from factory_kit.token_usage.models import (
     timestamp_in_window,
 )
 
-# Priority 1: explicit role / action phrases in a subagent's initial prompt.
-_SUBAGENT_PROMPT_ROLE_HINTS: tuple[tuple[str, str], ...] = (
-    ("security review", "security"),
-    ("factory-security", "security"),
-    ("review-security.md", "security"),
-    ("ui/ux review", "uiux"),
-    ("uiux review", "uiux"),
-    ("factory-uiux", "uiux"),
-    ("review-uiux.md", "uiux"),
-    ("e2e review", "e2e"),
-    ("factory-e2e", "e2e"),
-    ("review-e2e.md", "e2e"),
-    ("write the spec", "spec_writer"),
-    ("factory-spec-writer", "spec_writer"),
-    ("spec-writer", "spec_writer"),
-    ("build factory job", "builder"),
-    ("factory-builder", "builder"),
-    ("review factory job", "principal"),
-    ("factory-principal", "principal"),
-    ("review-principal.md", "principal"),
+# Priority 1: explicit role names or deliverable-write directives in a subagent's initial prompt.
+# Checked before passive filename mentions so precedent paths in Context/Background never hijack the role.
+_SUBAGENT_PROMPT_DIRECTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bfactory-spec-writer\b|\bspec-writer\b|\bwrite the spec\b|\b(?:write|update|revise)\b[^\n]{0,80}\bspec\.md\b", re.IGNORECASE), "spec_writer"),
+    (re.compile(r"\bfactory-builder\b|\bbuild factory job\b|\b(?:write|update|implement)\b[^\n]{0,80}\bbuild\.md\b", re.IGNORECASE), "builder"),
+    (re.compile(r"\bfactory-security\b|\bsecurity review\b|\b(?:write|save)\b[^\n]{0,80}\breview-security\.md\b", re.IGNORECASE), "security"),
+    (re.compile(r"\bfactory-uiux\b|\bui/?ux review\b|\b(?:write|save)\b[^\n]{0,80}\breview-uiux\.md\b", re.IGNORECASE), "uiux"),
+    (re.compile(r"\bfactory-e2e\b|\be2e review\b|\b(?:write|save)\b[^\n]{0,80}\breview-e2e\.md\b", re.IGNORECASE), "e2e"),
+    (re.compile(r"\bfactory-principal\b|\breview factory job\b|\b(?:write|save)\b[^\n]{0,80}\breview-principal\.md\b", re.IGNORECASE), "principal"),
 )
 
-# Priority 2: fallback artifact names when prompt is terse (e.g. "Write factory/jobs/.../spec.md").
+# Priority 2: fallback artifact filenames checked on prompt header lines first, then full prompt.
 _SUBAGENT_ARTIFACT_ROLE_HINTS: tuple[tuple[str, str], ...] = (
-    ("build.md", "builder"),
+    ("review-security.md", "security"),
+    ("review-uiux.md", "uiux"),
+    ("review-e2e.md", "e2e"),
+    ("review-principal.md", "principal"),
     ("spec.md", "spec_writer"),
+    ("build.md", "builder"),
 )
 
-_ROUND_RE = re.compile(r"(?:round[-_ ]?(\d+)|/round-(\d+)/)", re.IGNORECASE)
+_EXPLICIT_ROUND_RE = re.compile(r"(?<![/\w-])round(?:\s*[:#]\s*|\s+)(\d+)\b", re.IGNORECASE)
+_JOB_PLACEHOLDER_ROUND_RE = re.compile(r"\bJOB/round-(\d+)/", re.IGNORECASE)
+_GENERIC_PATH_ROUND_RE = re.compile(r"(?<!\S)(?!jobs/[A-Za-z0-9._-]+/round-)[^\s]*/round-(\d+)/", re.IGNORECASE)
 _JOB_PATH_RE = re.compile(r"(?:\.worktrees|factory/jobs)/([A-Za-z0-9][A-Za-z0-9._-]*)")
 _JOB_PHRASE_RE = re.compile(r"\bfactory\s+job\s+([A-Za-z0-9][A-Za-z0-9._-]*)", re.IGNORECASE)
 _SLASH_FACTORY_RE = re.compile(
@@ -124,13 +119,54 @@ def _extract_user_text_only(entry: dict[str, Any]) -> str:
 
 
 def _infer_role_from_prompt(prompt: str) -> str:
-    lower = prompt.lower()
-    for needle, role_name in _SUBAGENT_PROMPT_ROLE_HINTS:
-        if needle in lower:
+    for pattern, role_name in _SUBAGENT_PROMPT_DIRECTIVE_PATTERNS:
+        if pattern.search(prompt):
             return role_name
+    header_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()][:4]
+    header_lower = "\n".join(header_lines).lower()
+    for needle, role_name in _SUBAGENT_ARTIFACT_ROLE_HINTS:
+        if needle in header_lower:
+            return role_name
+    lower = prompt.lower()
     for needle, role_name in _SUBAGENT_ARTIFACT_ROLE_HINTS:
         if needle in lower:
             return role_name
+    return ""
+
+
+def _infer_round_from_prompt(prompt: str, *, role: str = "", owner_job_id: str = "") -> int:
+    """Infer round number from prompt directives or own-job paths, ignoring precedent job paths."""
+    if role in ("spec_writer", "orchestrator"):
+        return 0
+    if not prompt:
+        return 0
+    m_exp = _EXPLICIT_ROUND_RE.search(prompt)
+    if m_exp and m_exp.group(1).isdigit():
+        return int(m_exp.group(1))
+    m_job = _JOB_PLACEHOLDER_ROUND_RE.search(prompt)
+    if m_job and m_job.group(1).isdigit():
+        return int(m_job.group(1))
+    if owner_job_id:
+        m_own = re.search(rf"{re.escape(owner_job_id)}/round-(\d+)/", prompt, re.IGNORECASE)
+        if m_own and m_own.group(1).isdigit():
+            return int(m_own.group(1))
+    else:
+        m_gen = _GENERIC_PATH_ROUND_RE.search(prompt)
+        if m_gen and m_gen.group(1).isdigit():
+            return int(m_gen.group(1))
+    return 0
+
+
+def _read_sibling_agent_type(meta_path_str: str) -> str:
+    if not meta_path_str:
+        return ""
+    try:
+        data = json.loads(Path(meta_path_str).read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            raw = data.get("agentType") or data.get("agent_type") or data.get("subagent_type") or ""
+            return str(raw).strip()
+    except (OSError, json.JSONDecodeError):
+        pass
     return ""
 
 
@@ -140,12 +176,16 @@ def _cached_transcript_meta(
     mtime_ns: int,
     size: int,
     known_jobs: frozenset[str] | None,
+    meta_path_str: str = "",
+    meta_mtime_ns: int = 0,
+    meta_size: int = 0,
 ) -> dict[str, Any]:
     path = Path(path_str)
     meta: dict[str, Any] = {
         "cwd": "",
         "session_id": path.stem,
         "agent_id": "",
+        "agent_type": "",
         "inferred_role": "",
         "inferred_round": 0,
         "owner_job_id": "",
@@ -185,12 +225,6 @@ def _cached_transcript_meta(
 
     meta["text_sample"] = first_prompt
     if first_prompt:
-        meta["inferred_role"] = _infer_role_from_prompt(first_prompt)
-        m_round = _ROUND_RE.search(first_prompt)
-        if m_round:
-            grp = m_round.group(1) or m_round.group(2)
-            if grp and grp.isdigit():
-                meta["inferred_round"] = int(grp)
         meta["owner_job_id"] = _extract_job_id_from_text(first_prompt, known_jobs=known_jobs)
 
     if not meta["owner_job_id"] and meta["cwd"]:
@@ -201,6 +235,21 @@ def _cached_transcript_meta(
             if known_jobs is None or cand in known_jobs:
                 meta["owner_job_id"] = cand
 
+    # Authoritative subagent role from sibling `agent-<id>.meta.json` when present.
+    sibling_agent_type = _read_sibling_agent_type(meta_path_str)
+    if sibling_agent_type:
+        meta["agent_type"] = sibling_agent_type
+        meta["inferred_role"] = normalize_usage_role(sibling_agent_type, default="")
+    elif first_prompt:
+        meta["inferred_role"] = _infer_role_from_prompt(first_prompt)
+
+    if first_prompt:
+        meta["inferred_round"] = _infer_round_from_prompt(
+            first_prompt,
+            role=meta["inferred_role"],
+            owner_job_id=meta["owner_job_id"],
+        )
+
     return meta
 
 
@@ -209,7 +258,7 @@ def infer_claude_transcript_meta(
     *,
     known_jobs: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Inspect a Claude transcript's header & initial user prompt (excluding tool outputs)."""
+    """Inspect a Claude transcript's sibling meta, header & initial user prompt (excluding tool outputs)."""
     try:
         st = path.stat()
     except OSError:
@@ -217,13 +266,35 @@ def infer_claude_transcript_meta(
             "cwd": "",
             "session_id": path.stem,
             "agent_id": "",
+            "agent_type": "",
             "inferred_role": "",
             "inferred_round": 0,
             "owner_job_id": "",
             "text_sample": "",
         }
+    meta_path_str = ""
+    meta_mtime_ns = 0
+    meta_size = 0
+    sibling_meta = path.with_suffix(".meta.json")
+    try:
+        mst = sibling_meta.stat()
+        meta_path_str = str(sibling_meta.resolve())
+        meta_mtime_ns = mst.st_mtime_ns
+        meta_size = mst.st_size
+    except OSError:
+        pass
     kj = frozenset(known_jobs) if known_jobs is not None else None
-    return dict(_cached_transcript_meta(str(path.resolve()), st.st_mtime_ns, st.st_size, kj))
+    return dict(
+        _cached_transcript_meta(
+            str(path.resolve()),
+            st.st_mtime_ns,
+            st.st_size,
+            kj,
+            meta_path_str,
+            meta_mtime_ns,
+            meta_size,
+        )
+    )
 
 
 def parse_claude_transcript(

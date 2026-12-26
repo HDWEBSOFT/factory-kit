@@ -152,8 +152,11 @@ def process_usage_hook_payload(payload: dict[str, Any], runtime: str = "claude")
     else:
         eff_role = "orchestrator"
 
-    inferred_round = int(meta.get("inferred_round") or 0)
-    eff_round = inferred_round if inferred_round > 0 else (0 if eff_role in ("spec_writer", "orchestrator") else board_round)
+    if eff_role in ("spec_writer", "orchestrator"):
+        eff_round = 0
+    else:
+        inferred_round = int(meta.get("inferred_round") or 0)
+        eff_round = inferred_round if inferred_round > 0 else board_round
 
     if is_multi_job_main and not is_subagent:
         turns = parse_claude_main_session_for_job(
@@ -174,7 +177,12 @@ def process_usage_hook_payload(payload: dict[str, Any], runtime: str = "claude")
         round_num=eff_round,
         pricing_overrides=get_pricing_overrides(),
     )
-    res = upsert_job_usage_records(root, job_id, records)
+    res = upsert_job_usage_records(
+        root,
+        job_id,
+        records,
+        prefer_new_metadata=bool(agent_type or meta.get("agent_type")),
+    )
     try:
         from factory_kit.workflow import sync_repo_to_db
 
