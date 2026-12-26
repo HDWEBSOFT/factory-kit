@@ -1,4 +1,4 @@
-"""Core Herdr CLI/backend discovery, process execution, and error handling."""
+"""Core herdr-core (`hc` + `herdr-app`) CLI discovery, process execution, and error handling."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ SHELL_AGENTS: frozenset[str] = frozenset({"", "sh", "bash", "zsh", "fish", "nu",
 
 
 class HerdrError(RuntimeError):
-    """Raised when a Herdr bridge command fails."""
+    """Raised when a herdr-core (`hc` / `herdr-app`) command fails."""
 
     def __init__(self, message: str, code: str = "herdr_error", status_code: int = 502) -> None:
         super().__init__(message)
@@ -80,34 +80,21 @@ def _find_executable(name_or_path: str) -> str | None:
     return None
 
 
-def _backend_kind_for_binary(binary_path: str) -> str:
-    stem = Path(binary_path).name.lower()
-    if stem in ("hc", "herdr-core"):
-        return "hc"
-    return "legacy"
-
-
 def resolve_herdr_backend() -> tuple[str, str] | None:
-    """Resolve active Herdr CLI backend: ('hc', path) or ('legacy', path) or None."""
+    """Resolve the active herdr-core (`hc`) CLI binary: ('hc', path) or None."""
     cfg = get_herdr_config()
     if not cfg.get("enabled", True):
         return None
     configured = str(cfg.get("binary") or "auto").strip()
-    if not configured or configured.lower() == "auto":
-        for name, kind in (("hc", "hc"), ("herdr-core", "hc"), ("herdr", "legacy")):
+    if not configured or configured.lower() in ("auto", "herdr"):
+        for name in ("hc", "herdr-core"):
             found = _find_executable(name)
             if found:
-                return kind, found
+                return "hc", found
         return None
     found = _find_executable(configured)
     if found:
-        return _backend_kind_for_binary(found), found
-    # Graceful fallback if config still points to legacy `herdr` after upgrading to `hc`
-    if configured.lower() == "herdr":
-        for name in ("hc", "herdr-core"):
-            alt = _find_executable(name)
-            if alt:
-                return "hc", alt
+        return "hc", found
     return None
 
 
@@ -121,9 +108,7 @@ def resolve_herdr_app_binary() -> str | None:
 
 
 def is_in_herdr_pane() -> bool:
-    if os.environ.get("HC_TERMINAL_ID"):
-        return True
-    return os.environ.get("HERDR_ENV") == "1" and bool(os.environ.get("HERDR_PANE_ID"))
+    return bool(os.environ.get("HC_TERMINAL_ID", "").strip())
 
 
 def current_herdr_context() -> dict[str, Any] | None:
@@ -135,15 +120,6 @@ def current_herdr_context() -> dict[str, Any] | None:
             "workspace_id": "",
             "tab_id": "",
             "pane_id": hc_tid,
-            "updated_at": utc_now_iso(),
-        }
-    if os.environ.get("HERDR_ENV") == "1" and os.environ.get("HERDR_PANE_ID"):
-        return {
-            "kind": "herdr",
-            "session": os.environ.get("HERDR_SESSION", ""),
-            "workspace_id": os.environ.get("HERDR_WORKSPACE_ID", ""),
-            "tab_id": os.environ.get("HERDR_TAB_ID", ""),
-            "pane_id": os.environ.get("HERDR_PANE_ID", ""),
             "updated_at": utc_now_iso(),
         }
     return None
@@ -174,21 +150,13 @@ def _run_herdr(
     args: list[str],
     *,
     timeout: float = 4.0,
-    session_override: str | None = None,
     stdin_text: str | None = None,
 ) -> tuple[str, subprocess.CompletedProcess[str]]:
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
     kind, binary = backend
-    cmd = [binary]
-    if kind == "legacy":
-        cfg = get_herdr_config()
-        session = session_override if session_override is not None else str(cfg.get("session") or "").strip()
-        if session:
-            cmd.extend(["--session", session])
-    cmd.extend(args)
-    return kind, _run_cmd(cmd, timeout=timeout, stdin_text=stdin_text)
+    return kind, _run_cmd([binary, *args], timeout=timeout, stdin_text=stdin_text)
 
 
 def _parse_json_output(raw: str) -> Any:
@@ -211,7 +179,7 @@ def _extract_error_message(proc: subprocess.CompletedProcess[str]) -> tuple[str,
             return code, msg
         if isinstance(err, str):
             return err, str(parsed.get("message") or err)
-    raw = (proc.stderr or proc.stdout or f"herdr exited with code {proc.returncode}").strip()
+    raw = (proc.stderr or proc.stdout or f"hc exited with code {proc.returncode}").strip()
     return "herdr_error", raw
 
 
@@ -231,12 +199,5 @@ def herdr_version() -> str | None:
 def _require_hc_backend() -> str:
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, binary = backend
-    if kind != "hc":
-        raise HerdrError(
-            "Worker dispatch requires herdr-core (`hc`); legacy `herdr` 0.9.x does not support `hc run --bg`.",
-            code="hc_required",
-            status_code=501,
-        )
-    return binary
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
+    return backend[1]

@@ -125,7 +125,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hd = sub.add_parser("herdr", help="Herdr integration and Companion Mod helpers")
     hd_sub = p_hd.add_subparsers(dest="herdr_action", required=True)
-    hd_sub.add_parser("snippet", help="Print ~/.config/herdr/config.toml sidebar snippet")
     hd_sub.add_parser("status", help="Show Herdr connection and live agent list")
     p_hd_ins = hd_sub.add_parser("install-mod", help="Install the Factory Kit Companion Mod into Herdr.app")
     p_hd_ins.add_argument("--herdr-app-home", help="Target Herdr.app config directory (default: ~/.config/herdr-app)")

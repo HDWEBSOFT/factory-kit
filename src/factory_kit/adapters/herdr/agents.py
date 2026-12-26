@@ -1,4 +1,4 @@
-"""Herdr interactive agent discovery, output reading, prompt, keys, and focus controls."""
+"""herdr-core (`hc` + `herdr-app`) interactive agent discovery, output reading, prompt, keys, and focus controls."""
 
 from __future__ import annotations
 
@@ -25,25 +25,6 @@ from factory_kit.config import get_herdr_config
 
 _AGENTS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _AGENTS_CACHE_TTL_S = 2.0
-
-
-def _normalize_legacy_agent_info(raw: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "pane_id": str(raw.get("pane_id") or ""),
-        "workspace_id": str(raw.get("workspace_id") or ""),
-        "tab_id": str(raw.get("tab_id") or ""),
-        "terminal_id": raw.get("terminal_id"),
-        "agent": str(raw.get("agent") or ""),
-        "display_agent": raw.get("display_agent") or raw.get("agent"),
-        "name": raw.get("name"),
-        "status": str(raw.get("agent_status") or raw.get("status") or "unknown"),
-        "cwd": raw.get("cwd") or "",
-        "foreground_cwd": raw.get("foreground_cwd") or "",
-        "focused": bool(raw.get("focused", False)),
-        "interactive_ready": raw.get("interactive_ready"),
-        "title": raw.get("title") or raw.get("terminal_title_stripped") or raw.get("terminal_title") or "",
-        "tokens": raw.get("tokens") if isinstance(raw.get("tokens"), dict) else {},
-    }
 
 
 def _normalize_hc_terminal(raw: dict[str, Any]) -> dict[str, Any]:
@@ -79,58 +60,33 @@ def _is_hc_agent_terminal(raw: dict[str, Any]) -> bool:
     return agent_kind not in SHELL_AGENTS
 
 
-def list_agents(*, use_cache: bool = True, session_override: str | None = None) -> list[dict[str, Any]]:
+def list_agents(*, use_cache: bool = True) -> list[dict[str, Any]]:
     global _AGENTS_CACHE
     now = time.monotonic()
-    if use_cache and session_override is None and _AGENTS_CACHE is not None:
+    if use_cache and _AGENTS_CACHE is not None:
         ts, cached = _AGENTS_CACHE
         if now - ts < _AGENTS_CACHE_TTL_S:
             return list(cached)
 
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, _binary = backend
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
 
-    if kind == "hc":
-        _k, proc = _run_herdr(["ls", "--json"], timeout=4.0)
-        if proc.returncode != 0:
-            code, msg = _extract_error_message(proc)
-            raise HerdrError(msg, code=code, status_code=503)
-        parsed = _parse_json_output(proc.stdout)
-        terminals = parsed.get("terminals") if isinstance(parsed, dict) else parsed
-        if not isinstance(terminals, list):
-            terminals = []
-        agents = [
-            _normalize_hc_terminal(item)
-            for item in terminals
-            if isinstance(item, dict) and item.get("address") and _is_hc_agent_terminal(item)
-        ]
-    else:
-        _k, proc = _run_herdr(["agent", "list"], timeout=4.0, session_override=session_override)
-        if proc.returncode != 0:
-            code, msg = _extract_error_message(proc)
-            raise HerdrError(msg, code=code, status_code=503)
-        parsed = _parse_json_output(proc.stdout)
-        raw_agents: list[Any] = []
-        if isinstance(parsed, list):
-            raw_agents = parsed
-        elif isinstance(parsed, dict):
-            result = parsed.get("result", parsed)
-            if isinstance(result, list):
-                raw_agents = result
-            elif isinstance(result, dict):
-                candidates = result.get("agents")
-                if isinstance(candidates, list):
-                    raw_agents = candidates
-        agents = [
-            _normalize_legacy_agent_info(item)
-            for item in raw_agents
-            if isinstance(item, dict) and item.get("pane_id")
-        ]
+    _k, proc = _run_herdr(["ls", "--json"], timeout=4.0)
+    if proc.returncode != 0:
+        code, msg = _extract_error_message(proc)
+        raise HerdrError(msg, code=code, status_code=503)
+    parsed = _parse_json_output(proc.stdout)
+    terminals = parsed.get("terminals") if isinstance(parsed, dict) else parsed
+    if not isinstance(terminals, list):
+        terminals = []
+    agents = [
+        _normalize_hc_terminal(item)
+        for item in terminals
+        if isinstance(item, dict) and item.get("address") and _is_hc_agent_terminal(item)
+    ]
 
-    if session_override is None:
-        _AGENTS_CACHE = (now, agents)
+    _AGENTS_CACHE = (now, agents)
     return list(agents)
 
 
@@ -139,13 +95,11 @@ def invalidate_agents_cache() -> None:
     _AGENTS_CACHE = None
 
 
-def get_snapshot(session_override: str | None = None) -> dict[str, Any]:
+def get_snapshot() -> dict[str, Any]:
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, _binary = backend
-    args = ["ls", "--json"] if kind == "hc" else ["api", "snapshot"]
-    _k, proc = _run_herdr(args, timeout=4.0, session_override=session_override)
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
+    _k, proc = _run_herdr(["ls", "--json"], timeout=4.0)
     if proc.returncode != 0:
         code, msg = _extract_error_message(proc)
         raise HerdrError(msg, code=code, status_code=503)
@@ -156,7 +110,7 @@ def get_snapshot(session_override: str | None = None) -> dict[str, Any]:
     return result if isinstance(result, dict) else {}
 
 
-def herdr_status(session_override: str | None = None) -> dict[str, Any]:
+def herdr_status() -> dict[str, Any]:
     cfg = get_herdr_config()
     enabled = bool(cfg.get("enabled", True))
     if not enabled:
@@ -177,13 +131,13 @@ def herdr_status(session_override: str | None = None) -> dict[str, Any]:
             "available": False,
             "binary": None,
             "version": None,
-            "error": "herdr/hc binary not found",
+            "error": "herdr-core (`hc`) binary not found",
             "agents": [],
         }
     kind, binary = backend
     ver = _pkg_attr("herdr_version", herdr_version)()
     try:
-        agents = _pkg_attr("list_agents", list_agents)(use_cache=True, session_override=session_override)
+        agents = _pkg_attr("list_agents", list_agents)(use_cache=True)
         return {
             "enabled": True,
             "backend": kind,
@@ -221,7 +175,7 @@ def resolve_agent_for_job(
     worktree: str,
     agents: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Resolve a job's Herdr pane/terminal binding: 'bound', 'inferred', or 'unbound'."""
+    """Resolve a job's Herdr terminal binding: 'bound', 'inferred', or 'unbound'."""
     bound_pane = str((runtime or {}).get("pane_id") or "").strip()
     if bound_pane:
         for ag in agents:
@@ -263,81 +217,32 @@ def resolve_agent_for_job(
     }
 
 
-def read_agent_output(
-    target: str,
-    *,
-    lines: int = 150,
-    source: str = "recent",
-    fmt: str = "text",
-    session_override: str | None = None,
-) -> dict[str, Any]:
+def read_agent_output(target: str, *, lines: int = 150) -> dict[str, Any]:
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, _binary = backend
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
     clamped_lines = max(10, min(lines, 1000))
 
-    if kind == "hc":
-        _k, proc = _run_herdr(["read", target, "--lines", str(clamped_lines)], timeout=4.0)
-        if proc.returncode != 0:
-            code, msg = _extract_error_message(proc)
-            status = 404 if "not_found" in code or "not found" in msg.lower() else 502
-            raise HerdrError(msg, code=code, status_code=status)
-        return {
-            "pane_id": target,
-            "text": proc.stdout,
-            "truncated": False,
-            "revision": None,
-            "source": "hc-read",
-        }
-
-    if source not in ("visible", "recent", "recent-unwrapped", "detection"):
-        source = "recent"
-    if fmt not in ("text", "ansi"):
-        fmt = "text"
-    _k, proc = _run_herdr(
-        ["agent", "read", target, "--source", source, "--lines", str(clamped_lines), "--format", fmt],
-        timeout=4.0,
-        session_override=session_override,
-    )
+    _k, proc = _run_herdr(["read", target, "--lines", str(clamped_lines)], timeout=4.0)
     if proc.returncode != 0:
         code, msg = _extract_error_message(proc)
         status = 404 if "not_found" in code or "not found" in msg.lower() else 502
         raise HerdrError(msg, code=code, status_code=status)
-
-    parsed = _parse_json_output(proc.stdout)
-    if isinstance(parsed, dict):
-        result = parsed.get("result", parsed)
-        if isinstance(result, dict):
-            inner = result.get("read") if isinstance(result.get("read"), dict) else result
-            return {
-                "pane_id": str(inner.get("pane_id") or target),
-                "text": str(inner.get("text") or ""),
-                "truncated": bool(inner.get("truncated", False)),
-                "revision": inner.get("revision"),
-                "source": str(inner.get("source") or source),
-            }
     return {
         "pane_id": target,
         "text": proc.stdout,
         "truncated": False,
         "revision": None,
-        "source": source,
+        "source": "hc-read",
     }
 
 
-def send_prompt(
-    target: str,
-    text: str,
-    *,
-    force: bool = False,
-    session_override: str | None = None,
-) -> dict[str, Any]:
+def send_prompt(target: str, text: str, *, force: bool = False) -> dict[str, Any]:
     clean_text = text.strip()
     if not clean_text:
         raise HerdrError("Prompt text cannot be empty", code="empty_prompt", status_code=400)
 
-    agents = _pkg_attr("list_agents", list_agents)(use_cache=False, session_override=session_override)
+    agents = _pkg_attr("list_agents", list_agents)(use_cache=False)
     matched = next((a for a in agents if a["pane_id"] == target or a.get("name") == target), None)
     if matched is None:
         raise HerdrError(f"Agent '{target}' is not currently running in Herdr", code="agent_not_found", status_code=404)
@@ -356,17 +261,13 @@ def send_prompt(
 
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, _binary = backend
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
 
-    if kind == "hc":
-        args = ["send", "--json"]
-        if force:
-            args.append("--force")
-        args.extend([target, clean_text])
-        _k, proc = _run_herdr(args, timeout=6.0)
-    else:
-        _k, proc = _run_herdr(["agent", "prompt", target, clean_text], timeout=6.0, session_override=session_override)
+    args = ["send", "--json"]
+    if force:
+        args.append("--force")
+    args.extend([target, clean_text])
+    _k, proc = _run_herdr(args, timeout=6.0)
 
     invalidate_agents_cache()
     if proc.returncode != 0:
@@ -392,19 +293,12 @@ def validate_keys(keys: list[str]) -> list[str]:
     return normalized
 
 
-def send_keys(
-    target: str,
-    keys: list[str],
-    *,
-    session_override: str | None = None,
-) -> dict[str, Any]:
+def send_keys(target: str, keys: list[str]) -> dict[str, Any]:
     clean_keys = validate_keys(keys)
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, _binary = backend
-    args = ["keys", "--json", target, *clean_keys] if kind == "hc" else ["agent", "send-keys", target, *clean_keys]
-    _k, proc = _run_herdr(args, timeout=5.0, session_override=session_override)
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
+    _k, proc = _run_herdr(["keys", "--json", target, *clean_keys], timeout=5.0)
     invalidate_agents_cache()
     if proc.returncode != 0:
         code, msg = _extract_error_message(proc)
@@ -413,31 +307,22 @@ def send_keys(
     return {"ok": True, "pane_id": target, "keys": clean_keys}
 
 
-def focus_agent(target: str, *, session_override: str | None = None) -> dict[str, Any]:
+def focus_agent(target: str) -> dict[str, Any]:
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
     if not backend:
-        raise HerdrError("Herdr binary not found or disabled in config", code="herdr_unavailable", status_code=503)
-    kind, _binary = backend
+        raise HerdrError("herdr-core (`hc`) binary not found or disabled in config", code="herdr_unavailable", status_code=503)
 
-    if kind == "hc":
-        herdr_app = _pkg_attr("resolve_herdr_app_binary", resolve_herdr_app_binary)()
-        if not herdr_app:
-            raise HerdrError("herdr-app CLI not found; cannot focus terminal window", code="herdr_app_missing", status_code=503)
-        proc = _run_cmd([herdr_app, "do", "agent.focus", "--terminal", target], timeout=4.0)
-        if proc.returncode != 0:
-            # Fallback to pane.focus for non-agent terminals
-            proc = _run_cmd([herdr_app, "do", "pane.focus", "--terminal", target], timeout=4.0)
-        if proc.returncode != 0:
-            code, msg = _extract_error_message(proc)
-            status = 404 if "not_found" in code or "not found" in msg.lower() else 502
-            raise HerdrError(msg, code=code, status_code=status)
-        if sys.platform == "darwin":
-            subprocess.run(["open", "-a", "Herdr"], capture_output=True, check=False)
-        return {"ok": True, "pane_id": target}
-
-    _k, proc = _run_herdr(["agent", "focus", target], timeout=4.0, session_override=session_override)
+    herdr_app = _pkg_attr("resolve_herdr_app_binary", resolve_herdr_app_binary)()
+    if not herdr_app:
+        raise HerdrError("herdr-app CLI not found; cannot focus terminal window", code="herdr_app_missing", status_code=503)
+    proc = _run_cmd([herdr_app, "do", "agent.focus", "--terminal", target], timeout=4.0)
+    if proc.returncode != 0:
+        # Fallback to pane.focus for non-agent terminals
+        proc = _run_cmd([herdr_app, "do", "pane.focus", "--terminal", target], timeout=4.0)
     if proc.returncode != 0:
         code, msg = _extract_error_message(proc)
         status = 404 if "not_found" in code or "not found" in msg.lower() else 502
         raise HerdrError(msg, code=code, status_code=status)
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-a", "Herdr"], capture_output=True, check=False)
     return {"ok": True, "pane_id": target}

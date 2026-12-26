@@ -72,7 +72,7 @@ def test_agent_bridge_csrf_bind_prompt_keys_focus(monkeypatch, tmp_path: Path) -
     ]
     monkeypatch.setattr(
         "factory_kit.server.herdr_status",
-        lambda: {"available": True, "binary": "/usr/local/bin/herdr", "version": "herdr 0.9.5", "error": None, "agents": fake_agents},
+        lambda: {"available": True, "binary": "/Users/q/.local/bin/hc", "version": "hc 0.1.23", "error": None, "agents": fake_agents},
     )
     monkeypatch.setattr("factory_kit.server.list_agents", lambda **_kw: fake_agents)
     monkeypatch.setattr("factory_kit.server.report_job_metadata", lambda *_a, **_kw: True)

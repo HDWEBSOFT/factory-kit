@@ -15,35 +15,23 @@ from factory_kit.verify_queue import acquire_verify_slot, get_verify_queue_state
 
 
 def _fake_completed(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(args=["herdr"], returncode=rc, stdout=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(args=["hc"], returncode=rc, stdout=stdout, stderr=stderr)
 
 
-def test_herdr_context_and_metadata(monkeypatch) -> None:
+def test_herdr_ignores_legacy_env_and_requires_hc_terminal_id(monkeypatch) -> None:
     monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
     monkeypatch.setenv("HERDR_ENV", "1")
-    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w2")
-    monkeypatch.setenv("HERDR_TAB_ID", "w2:t1")
     monkeypatch.setenv("HERDR_PANE_ID", "w2:p5")
 
+    assert herdr.is_in_herdr_pane() is False
+    assert herdr.current_herdr_context() is None
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t9a")
+    assert herdr.is_in_herdr_pane() is True
     ctx = herdr.current_herdr_context()
     assert ctx is not None
-    assert ctx["kind"] == "herdr"
-    assert ctx["pane_id"] == "w2:p5"
-    assert ctx["workspace_id"] == "w2"
-
-    calls: list[list[str]] = []
-    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("legacy", "/usr/local/bin/herdr"))
-    monkeypatch.setattr(
-        herdr.subprocess,
-        "run",
-        lambda cmd, **_kw: (calls.append(list(cmd)), _fake_completed("{}") )[1],
-    )
-
-    assert herdr.report_job_metadata("w2:p5", project_slug="hdxpay", job_id="003-shell", stage="build", round_num=2)
-    assert any("--source" in c and "factory-kit" in c and "factory_job=003-shell" in c for c in calls)
-
-    assert herdr.clear_job_metadata("w2:p5")
-    assert any("--clear-token" in c and "--clear-title" in c for c in calls)
+    assert ctx["kind"] == "herdr-core"
+    assert ctx["pane_id"] == "t9a"
 
 
 def test_herdr_core_hc_context_list_labels_and_controls(monkeypatch) -> None:
@@ -107,18 +95,24 @@ def test_herdr_core_hc_context_list_labels_and_controls(monkeypatch) -> None:
 
 
 def test_herdr_notify_stage_transition_dedup(monkeypatch, tmp_path: Path) -> None:
+    import importlib
+
+    herdr_notify = importlib.import_module("factory_kit.adapters.herdr.notify")
     monkeypatch.setenv("FACTORY_KIT_HOME", str(tmp_path / ".factory-kit"))
-    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("legacy", "/usr/local/bin/herdr"))
+    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("hc", "/Users/q/.local/bin/hc"))
+    monkeypatch.setattr(herdr_notify.sys, "platform", "darwin")
+    monkeypatch.setattr(herdr_notify.shutil, "which", lambda name: "/usr/bin/osascript" if name == "osascript" else None)
     calls: list[list[str]] = []
     monkeypatch.setattr(
         herdr.subprocess,
         "run",
-        lambda cmd, **_kw: (calls.append(list(cmd)), _fake_completed("{}") )[1],
+        lambda cmd, **_kw: (calls.append(list(cmd)), _fake_completed(""))[1],
     )
 
     assert herdr.notify_stage_transition("ewebinar", "001-demo", "build", "needs-human", title="Demo") is True
     assert len(calls) == 1
-    assert "--sound" in calls[0] and "request" in calls[0]
+    assert calls[0][0] == "osascript"
+    assert 'sound name "Ping"' in calls[0][2]
 
     # Same stage should not notify again
     assert herdr.notify_stage_transition("ewebinar", "001-demo", "needs-human", "needs-human", title="Demo") is False
@@ -174,7 +168,7 @@ def test_herdr_resolve_and_prompt_guards(monkeypatch, tmp_path: Path) -> None:
     assert res_stale["stale_binding"] is True
 
     # Prompt state guards
-    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("legacy", "/usr/local/bin/herdr"))
+    monkeypatch.setattr(herdr, "resolve_herdr_backend", lambda: ("hc", "/Users/q/.local/bin/hc"))
     monkeypatch.setattr(herdr, "list_agents", lambda **_kw: agents)
     monkeypatch.setattr(herdr.subprocess, "run", lambda cmd, **_kw: _fake_completed(json.dumps({"ok": True})))
 

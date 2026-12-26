@@ -16,7 +16,7 @@ This project is inspired by **[Build a Better Software Factory with Claude Code]
 - **Persistent job artifacts & Ticket Tracker Sync (ClickUp, monday.com):** Persists text/log artifacts (`spec.md`, `build.md`, reviews, verify logs) in SQLite/PostgreSQL with disk-first / DB-fallback serving, and syncs ADRs + per-slice specs to ClickUp or monday.com with zero LLM token usage (supports `auto` and `manual` sync modes).
 - **Always-on background daemon (macOS `launchd`):** Run the dashboard continuously at `http://127.0.0.1:8787` with `factory-kit daemon install` and open it anytime via `factory-kit open`.
 - **Optional Herdr integration (`hc` + `herdr-app`) & native Companion Mod:**
-  - Automatically detects `herdr-core` (`hc`) + `herdr-app` (with legacy `herdr` fallback) to bind jobs to live agent terminals, stream output, send audited quick keys/prompts, focus panes, and deliver stage notifications.
+  - Automatically detects `herdr-core` (`hc`) + `herdr-app` to bind jobs to live agent terminals, stream output, send audited quick keys/prompts, focus panes, and deliver stage notifications.
   - Bundles a native GPUI **Herdr.app Companion Mod** (open as an overlay, tab, or split pane right inside Herdr) while keeping `factory-kit` **100% standalone** if you do not use Herdr (`[herdr] enabled = false`).
 
 ## Prerequisites
@@ -112,8 +112,6 @@ herdr-app do tab.new --name "Factory Kit" --mod factory-kit   # Dedicated tab
 herdr-app do pane.split --direction right --mod factory-kit   # Split pane beside terminal
 ```
 
-> Legacy `herdr` CLI users can also generate a sidebar snippet via `factory-kit herdr snippet`.
-
 ## Configuration (`~/.factory-kit/config.toml`)
 
 ```toml
@@ -125,7 +123,7 @@ port = 8787
 
 [herdr]
 enabled = true          # Set to false for strict standalone mode (hides Herdr UI & skips CLI calls)
-binary = "auto"         # Auto-detects `hc` (herdr-core), falls back to legacy `herdr`
+binary = "auto"         # Auto-detects `hc` (herdr-core)
 notify_stages = ["needs-human", "pr-open", "failed"]
 notify_verify_fail = true
 
@@ -156,7 +154,7 @@ base_branch = "origin/dev"
 | `factory-kit stats` / `list-checks` | View cross-project job metrics and open manual checks |
 | `factory-kit verify <job_id> --worktree <path> [--full\|--affected] [--local\|--machine <id>]` | Run stack-aware verification (`full` or diff-`affected`, local or remote `hc` machine) |
 | `factory-kit verify-suite [--local\|--machine <id>] [--ref <ref>] [--components <list>]` | Explicitly run the full test suite on `HEAD`, a git ref, or a worktree (writes `factory/suite-runs/`) |
-| `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod\|snippet>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
+| `factory-kit herdr <status\|install-mod\|mod-status\|uninstall-mod>` | Manage Herdr bridge diagnostics and the native Herdr.app Companion Mod |
 | `factory-kit tracker <status\|mode\|discover\|inspect\|pull\|sync\|link\|link-adr>` | Pull tickets (`from-ticket`), toggle `auto`/`manual`, and sync ADRs & specs (ClickUp, Monday) |
 | `factory-kit search "<query>" [--project <slug>]` | Full-text search across all persisted job artifacts via SQLite FTS5 (also `Cmd+K` in Dashboard) |
 

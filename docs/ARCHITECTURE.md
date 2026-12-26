@@ -139,7 +139,7 @@ Every major domain in `src/factory_kit/` is organized as a focused package with 
 | `src/factory_kit/workflow/` | State transitions (`lifecycle.py`), deterministic gates (`gates.py`), manual AC checks (`checks.py`), and Playwright app locks (`locks.py`). |
 | `src/factory_kit/affected/` | Fast static affected-test discovery for Python AST/stem (`python.py`), Vitest & JS/TS (`js.py`), .NET/C# (`dotnet.py`), and shared token/glob utilities (`common.py`). |
 | `src/factory_kit/adapters/verify/` | Stack-aware verification runners (`runner.py`, `python_ts.py`, `node_ts.py`, `dotnet.py`, `generic.py`, `parsers.py`) with baseline/known-failure filtering and `--standalone-out` support. |
-| `src/factory_kit/adapters/herdr/` | Herdr CLI bridge supporting `herdr-core` (`hc` + `herdr-app`) and legacy `herdr` (`core.py`, `notify.py`, `agents.py`, `terminals.py`, `remote.py`). |
+| `src/factory_kit/adapters/herdr/` | Herdr CLI bridge powered by `herdr-core` (`hc` + `herdr-app`) (`core.py`, `notify.py`, `agents.py`, `terminals.py`, `remote.py`). |
 | `src/factory_kit/adapters/tracker/` | Deterministic ticket tracker adapters (`base.py`, `registry.py`, `clickup.py`, `monday.py`). |
 | `src/factory_kit/adapters/forge.py` | GitHub (`gh`) and Azure DevOps (`az`) PR status synchronization. |
 | `src/factory_kit/dispatch/` | Multi-runtime routing preflight (`routing.py`), brief rendering (`brief.py`), worker execution loop including one-shot `agy -p` (`runner.py`), and worker slot locking (`slots.py`). |

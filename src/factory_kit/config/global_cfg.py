@@ -19,11 +19,8 @@ DEFAULT_SERVER_CONFIG: dict[str, Any] = {
 DEFAULT_HERDR_CONFIG: dict[str, Any] = {
     "enabled": True,
     "binary": "auto",
-    "session": "",
     "notify_stages": ["needs-human", "pr-open", "failed"],
     "notify_verify_fail": True,
-    "notify_position": "bottom-right",
-    "metadata_ttl_ms": 0,
 }
 
 DEFAULT_VERIFY_QUEUE_CONFIG: dict[str, Any] = {

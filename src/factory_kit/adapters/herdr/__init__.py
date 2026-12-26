@@ -1,4 +1,4 @@
-"""Herdr integration adapter supporting both herdr-core (`hc` + `herdr-app`) and legacy `herdr`."""
+"""Herdr integration adapter powered by herdr-core (`hc` + `herdr-app`)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from factory_kit.adapters.herdr.agents import (
     _is_hc_agent_terminal,
     _norm_path,
     _normalize_hc_terminal,
-    _normalize_legacy_agent_info,
     focus_agent,
     get_snapshot,
     herdr_status,
@@ -25,7 +24,6 @@ from factory_kit.adapters.herdr.core import (
     SHELL_AGENTS,
     TERMINAL_STAGES,
     HerdrError,
-    _backend_kind_for_binary,
     _extract_error_message,
     _find_executable,
     _parse_json_output,
@@ -42,7 +40,6 @@ from factory_kit.adapters.herdr.core import (
 from factory_kit.adapters.herdr.notify import (
     _macos_notify,
     clear_job_metadata,
-    herdr_sidebar_snippet,
     notify,
     notify_stage_transition,
     report_job_metadata,
@@ -76,14 +73,12 @@ __all__ = [
     "TERMINAL_NAME_MAX",
     "TERMINAL_STAGES",
     "HerdrError",
-    "_backend_kind_for_binary",
     "_extract_error_message",
     "_find_executable",
     "_is_hc_agent_terminal",
     "_macos_notify",
     "_norm_path",
     "_normalize_hc_terminal",
-    "_normalize_legacy_agent_info",
     "_parse_json_output",
     "_require_hc_backend",
     "_run_cmd",
@@ -95,7 +90,6 @@ __all__ = [
     "get_machine_status",
     "get_snapshot",
     "get_terminal",
-    "herdr_sidebar_snippet",
     "herdr_status",
     "herdr_version",
     "invalidate_agents_cache",

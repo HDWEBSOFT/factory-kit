@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import select
 
 from factory_kit import __version__
-from factory_kit.adapters.herdr import herdr_sidebar_snippet, herdr_status
+from factory_kit.adapters.herdr import herdr_status
 from factory_kit.cli.common import _ensure_git_info_exclude, _format_duration, _resolve_repo_for_cli, _templates_root
 from factory_kit.config import (
     build_repo_config_dict,
@@ -465,7 +465,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
     tools: dict[str, str | None] = {}
-    for binary in ("factory-kit", "agy", "hc", "herdr-app", "herdr", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
+    for binary in ("factory-kit", "agy", "hc", "herdr-app", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
         tools[binary] = shutil.which(binary)
 
     claude_dir = Path.home() / ".claude"
@@ -626,9 +626,6 @@ def cmd_open(args: argparse.Namespace) -> int:
 
 def cmd_herdr(args: argparse.Namespace) -> int:
     action = args.herdr_action
-    if action == "snippet":
-        print(herdr_sidebar_snippet(), end="")
-        return 0
     if action == "status":
         print(json.dumps(herdr_status(), indent=2))
         return 0

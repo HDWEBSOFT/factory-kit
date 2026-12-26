@@ -27,7 +27,7 @@ def set_terminal_labels(target: str, labels: dict[str, str], *, timeout: float =
     if not target or not labels:
         return False
     backend = _pkg_attr("resolve_herdr_backend", resolve_herdr_backend)()
-    if not backend or backend[0] != "hc":
+    if not backend:
         return False
     pairs = [f"{k}={v}" for k, v in labels.items() if k]
     if not pairs:
