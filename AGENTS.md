@@ -5,7 +5,9 @@ This file guides coding agents working on `factory-kit` itself.
 ## Repository Layout
 
 - `src/factory_kit/cli/`: CLI entrypoint (`factory-kit ...`) split by domain (`parser.py`, `setup_cmds.py`, `verify_cmds.py`, `workflow_cmds.py`, `tracker_cmds.py`, `dispatch_cmds.py`, `usage_cmds.py`).
-- `src/factory_kit/config.py`: Global `~/.factory-kit/config.toml`, per-repo `factory/config.json`, stack presets, and non-secret tracker config + secret token resolution.
+- `src/factory_kit/config/`: Global `~/.factory-kit/config.toml` (`global_cfg.py`), stack presets (`presets.py`), per-repo detection & `factory/config.json` loaders (`repo.py`), and secret token resolution (`secrets.py`).
+- `src/factory_kit/affected/`: Stack-aware affected test discovery (`common.py`, `python.py`, `js.py`, `dotnet.py`).
+- `src/factory_kit/remote/`: Remote machine resolution (`machines.py`), incremental Git bundle sync (`git_sync.py`), and remote verify offloading (`verify.py`).
 - `src/factory_kit/db/`: SQLAlchemy 2 models (`models.py`), WAL SQLite / PostgreSQL session helpers (`session.py`), and Alembic migrations (`alembic/versions/`).
 - `src/factory_kit/ingest.py`: File-locked `RepoBoardStore` (`board.json`, `events.jsonl`) and incremental DB ingestor (jobs, reviews, checks, artifacts, tracker links, token usage).
 - `src/factory_kit/workflow/`: Deterministic job lifecycle transitions (`lifecycle.py`), manual checks (`checks.py`), spec/review/risk gates (`gates.py`), and singleton app lock (`locks.py`).
