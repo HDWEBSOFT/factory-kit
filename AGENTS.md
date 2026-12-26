@@ -4,18 +4,20 @@ This file guides coding agents working on `factory-kit` itself.
 
 ## Repository Layout
 
-- `src/factory_kit/cli.py`: CLI entrypoint (`factory-kit ...`).
+- `src/factory_kit/cli/`: CLI entrypoint (`factory-kit ...`) split by domain (`parser.py`, `setup_cmds.py`, `verify_cmds.py`, `workflow_cmds.py`, `tracker_cmds.py`, `dispatch_cmds.py`, `usage_cmds.py`).
 - `src/factory_kit/config.py`: Global `~/.factory-kit/config.toml`, per-repo `factory/config.json`, stack presets, and non-secret tracker config + secret token resolution.
 - `src/factory_kit/db/`: SQLAlchemy 2 models (`models.py`), WAL SQLite / PostgreSQL session helpers (`session.py`), and Alembic migrations (`alembic/versions/`).
-- `src/factory_kit/ingest.py`: File-locked `RepoBoardStore` (`board.json`, `events.jsonl`) and incremental DB ingestor (jobs, reviews, checks, artifacts, tracker links).
-- `src/factory_kit/workflow.py`: Deterministic job lifecycle transitions, spec gate, review planner, risk gate, and singleton app lock.
-- `src/factory_kit/server.py`: FastAPI REST + SSE backend (`http://127.0.0.1:8787`) serving the built React SPA (`web/dist`).
+- `src/factory_kit/ingest.py`: File-locked `RepoBoardStore` (`board.json`, `events.jsonl`) and incremental DB ingestor (jobs, reviews, checks, artifacts, tracker links, token usage).
+- `src/factory_kit/workflow/`: Deterministic job lifecycle transitions (`lifecycle.py`), manual checks (`checks.py`), spec/review/risk gates (`gates.py`), and singleton app lock (`locks.py`).
+- `src/factory_kit/dispatch/`: Multi-runtime role routing (`routing.py`), brief rendering (`brief.py`), worker dispatch runner (`runner.py`), and dispatch slot locks (`slots.py`).
+- `src/factory_kit/token_usage/`: Token usage models, pricing, Claude/Codex/Pi parsers, storage, and query aggregation.
+- `src/factory_kit/server/`: FastAPI REST + SSE backend (`http://127.0.0.1:8787`) serving the built React SPA (`web/dist`), split into `app.py`, `schemas.py`, `security.py`, `serializers.py`, `watchers.py`, `routes_projects.py`, `routes_jobs.py`, `routes_agents.py`.
 - `src/factory_kit/adapters/`:
   - `forge.py`: GitHub (`gh`) / Azure DevOps (`az`) PR sync.
-  - `verify.py`: Stack-aware verification runners (`python-ts`, `dotnet`, `generic`).
-  - `herdr.py`: Optional `herdr-core` (`hc`) + `herdr-app` bridge.
+  - `verify/`: Stack-aware verification runners (`runner.py`, `python_ts.py`, `node_ts.py`, `dotnet.py`, `generic.py`, `common.py`).
+  - `herdr/`: Optional `herdr-core` (`hc`) + `herdr-app` bridge (`core.py`, `notify.py`, `agents.py`, `terminals.py`, `remote.py`).
   - `tracker/`: External ticket tracker sync adapters (`base.py`, `registry.py`, `clickup.py`, `monday.py`).
-- `src/factory_kit/tracker_sync.py`: Provider-neutral ADR/Spec sync engine (`ADR → parent task/item`, `slice spec → subtask/subitem`, `1/1 → combined task/item`).
+- `src/factory_kit/tracker_sync/`: Provider-neutral ADR/Spec sync engine (`engine.py`, `rendering.py`, `linking.py`, `status.py`).
 - `src/factory_kit/templates/`: Installed Claude/Antigravity skills, subagents, ADR templates, and the native GPUI Herdr Companion Mod (`herdr_mod/main.js`).
 - `web/`: React + TypeScript + Vite dashboard frontend.
 
