@@ -305,6 +305,15 @@ def plan_route(
                 role_warnings.append(
                     f"Runtime '{target}' (codex) omits '--no-daemon'; Factory Kit will append '--no-daemon' automatically so Codex stays inside hc"
                 )
+            if (
+                kind == "agy"
+                and "--mode" not in argv
+                and not any(a.startswith("--mode=") for a in argv)
+                and "--dangerously-skip-permissions" not in argv
+            ):
+                role_warnings.append(
+                    f"Runtime '{target}' (agy) omits '--mode'; Factory Kit will append '--mode auto' for non-interactive print-mode dispatch"
+                )
 
         if role_errors and fallback_to_inline:
             warnings.extend([f"{e} (falling back to inline)" for e in role_errors])
@@ -326,6 +335,13 @@ def plan_route(
             eff_argv = list(rt_def.get("argv") or [])
             if rt_def.get("kind") == "codex" and "--no-daemon" not in eff_argv:
                 eff_argv.append("--no-daemon")
+            if (
+                rt_def.get("kind") == "agy"
+                and "--mode" not in eff_argv
+                and not any(a.startswith("--mode=") for a in eff_argv)
+                and "--dangerously-skip-permissions" not in eff_argv
+            ):
+                eff_argv.extend(["--mode", "auto"])
             resolved_roles[role] = {
                 "mode": "herdr",
                 "runtime": target,

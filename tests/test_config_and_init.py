@@ -119,7 +119,10 @@ def test_install_antigravity_plugin(tmp_path: Path) -> None:
     hooks = json.loads((agy_dir / "hooks.json").read_text(encoding="utf-8"))
     cmd = hooks["factory-kit-guard"]["PreToolUse"][0]["hooks"][0]["command"]
     assert "--runtime antigravity" in cmd
-    assert (agy_dir / "skills" / "factory" / "SKILL.md").is_symlink()
+    skill_dst = agy_dir / "skills" / "factory" / "SKILL.md"
+    assert skill_dst.is_file()
+    assert not skill_dst.is_symlink()
+    assert "/factory-kit:factory" in skill_dst.read_text(encoding="utf-8")
     assert (agy_dir / "agents" / "factory-builder.md").is_symlink()
     assert (agy_dir / "agents" / "factory-principal.md").is_symlink()
 
@@ -171,3 +174,13 @@ def test_detect_dotnet_slnx_multi_test_and_hybrid_frontend(tmp_path: Path) -> No
     assert cfg["verify"]["frontend_commands"] == ["npm --prefix frontend test"]
     assert "frontend/**/*.tsx" in cfg["policy"]["ui_globs"]
     assert "frontend/tests/**" in cfg["policy"]["test_ignore_globs"]
+
+
+def test_parse_agy_version_hook_compatibility() -> None:
+    from factory_kit.cli.setup_cmds import _parse_agy_version
+
+    assert _parse_agy_version("1.5.25") == ("1.5.25", False)
+    assert _parse_agy_version("1.6.0") == ("1.6.0", True)
+    assert _parse_agy_version("agy 1.6.4\n") == ("1.6.4", True)
+    assert _parse_agy_version("2.0.1") == ("2.0.1", True)
+    assert _parse_agy_version("") == (None, None)

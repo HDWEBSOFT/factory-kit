@@ -362,3 +362,110 @@ def test_dispatch_slot_queue_acquires_and_releases(tmp_path: Path, monkeypatch: 
 
     st_after = get_dispatch_queue_state()
     assert st_after["active"] == []
+
+
+def test_dispatch_agy_one_shot_print_mode_and_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_home(
+        tmp_path,
+        monkeypatch,
+        runtimes={"agy-bare": {"argv": ["agy", "--model", "Gemini Neon (High)"]}},
+        dispatch={"max_active_workers": 2, "close_pane_on_done": True},
+    )
+    repo = _make_repo(
+        tmp_path,
+        routing={
+            "default_profile": "agy-review",
+            "profiles": {"inline": {}, "agy-review": {"uiux": "agy-bare"}},
+        },
+    )
+    monkeypatch.setattr("factory_kit.dispatch.routing.resolve_herdr_backend", lambda: ("hc", "/usr/local/bin/hc"))
+    monkeypatch.setattr("factory_kit.dispatch.routing._find_local_binary", lambda exe: f"/usr/local/bin/{exe}")
+
+    plan = plan_route(repo, profile="agy-review")
+    assert plan["ready"] is True
+    assert "--mode" in plan["roles"]["uiux"]["argv"]
+    assert any("--mode auto" in w for w in plan["warnings"])
+
+    init_out = workflow_init_job(repo, slug="agy-ui-check", title="Agy UI check", sync_db=False)
+    job_id = init_out["id"]
+    wt = repo / ".worktrees" / job_id
+    wt.mkdir(parents=True)
+    job_dir = repo / "factory" / "jobs" / job_id
+
+    dry = dispatch_role(repo, job_id, role="uiux", round_num=1, worktree=wt, dry_run=True)
+    assert dry["ok"] is True
+    assert dry["one_shot"] is True
+    assert "-p" in dry["argv"]
+    assert "--output-format" in dry["argv"]
+    assert "json" in dry["argv"]
+    assert "--add-dir" in dry["argv"]
+    assert str(job_dir.resolve()) in dry["argv"]
+    assert str(repo.resolve()) in dry["argv"]
+
+    target_review = job_dir / "round-1" / "review-uiux.md"
+    sentinel = job_dir / "dispatches" / "r1-uiux.done"
+    calls: dict[str, Any] = {"spawned": [], "sent": [], "killed": []}
+
+    def fake_spawn(**kwargs: Any) -> dict[str, Any]:
+        calls["spawned"].append(kwargs)
+        return {"address": "t77", "name": kwargs["name"], "state": "live", "status": ""}
+
+    def fake_wait(target: str, **kwargs: Any) -> dict[str, Any]:
+        target_review.parent.mkdir(parents=True, exist_ok=True)
+        target_review.write_text("VERDICT: PASS\n\nUI looks good.\n", encoding="utf-8")
+        sentinel.write_text("DONE\n", encoding="utf-8")
+        return {"ok": True, "reason": "finished", "status": "", "state": "finished"}
+
+    def fake_get(target: str, **kwargs: Any) -> dict[str, Any]:
+        return {"address": target, "state": "finished", "status": ""}
+
+    # Simulate warning noise + PTY column-wrapped JSON output from `agy -p --output-format json`
+    wrapped_json = (
+        'warning: Invalid "unsandboxed" permission rules found\n'
+        '{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"Done",'
+        '\n"duration_seconds":4.2,"num_turns":3,"usage":{"input_tokens":12000,'
+        '\n"output_tokens":450,"thinking_tokens":300,"cache_read_tokens":2000,"total_tokens":14450}}\n'
+    )
+
+    monkeypatch.setattr("factory_kit.dispatch.runner.spawn_worker_terminal", fake_spawn)
+    monkeypatch.setattr("factory_kit.dispatch.runner.wait_terminal", fake_wait)
+    monkeypatch.setattr("factory_kit.dispatch.runner.get_terminal", fake_get)
+    monkeypatch.setattr(
+        "factory_kit.dispatch.runner.send_terminal_text",
+        lambda target, text, **kw: calls["sent"].append((target, text)),
+    )
+    monkeypatch.setattr(
+        "factory_kit.dispatch.runner.read_agent_output",
+        lambda target, **kw: {"pane_id": target, "text": wrapped_json},
+    )
+    monkeypatch.setattr(
+        "factory_kit.dispatch.runner.kill_terminal",
+        lambda target, **kw: calls["killed"].append(target) or {"ok": True},
+    )
+
+    res = dispatch_role(repo, job_id, role="uiux", round_num=1, worktree=wt)
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["verdict_line"] == "VERDICT: PASS"
+    assert calls["sent"] == []  # One-shot print mode must not send prompt via hc send
+    assert calls["killed"] == ["t77"]
+    assert res["usage"]["total_tokens"] == 14450
+    assert res["usage"]["models"] == ["Gemini Neon (High)"]
+
+    usage_file = job_dir / "usage.json"
+    assert usage_file.exists()
+    usage_data = json.loads(usage_file.read_text(encoding="utf-8"))
+    assert len(usage_data["records"]) == 1
+    rec = usage_data["records"][0]
+    assert rec["runtime"] == "agy"
+    assert rec["provider"] == "antigravity"
+    assert rec["role"] == "uiux"
+    assert rec["round"] == 1
+    assert rec["session_id"] == "conv-agy-1"
+    assert rec["input_tokens"] == 12000
+    assert rec["cache_read_tokens"] == 2000
+    assert rec["output_tokens"] == 450
+    assert rec["reasoning_tokens"] == 300

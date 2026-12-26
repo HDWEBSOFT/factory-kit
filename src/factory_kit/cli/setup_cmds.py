@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -397,14 +398,41 @@ def _install_antigravity(plugin_dir: Path, tmpl_root: Path, hook_cmd: str, dry_r
                 dst.unlink()
             dst.symlink_to(src)
 
-    actions.append({"kind": "symlink", "src": str(skill_src), "dst": str(skill_dst)})
+    # Copy SKILL.md as a regular file (Antigravity `agy plugin list` skips symlinked SKILL.md entries).
+    actions.append({"kind": "copy", "src": str(skill_src), "dst": str(skill_dst)})
     if not dry_run:
         skill_dst.parent.mkdir(parents=True, exist_ok=True)
         if skill_dst.is_symlink() or skill_dst.exists():
             skill_dst.unlink()
-        skill_dst.symlink_to(skill_src)
+        shutil.copyfile(skill_src, skill_dst)
 
     return actions
+
+
+_AGY_MIN_HOOK_VERSION: tuple[int, int, int] = (1, 6, 0)
+
+
+def _parse_agy_version(raw: str | None) -> tuple[str | None, bool | None]:
+    if not raw:
+        return None, None
+    m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", str(raw))
+    if not m:
+        return None, None
+    ver_str = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+    ver_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return ver_str, ver_tuple >= _AGY_MIN_HOOK_VERSION
+
+
+def _detect_agy_version(agy_bin: str | None) -> tuple[str | None, bool | None]:
+    if not agy_bin:
+        return None, None
+    try:
+        proc = subprocess.run([agy_bin, "--version"], capture_output=True, text=True, timeout=3.0, check=False)
+        if proc.returncode == 0:
+            return _parse_agy_version(proc.stdout.strip() or proc.stderr.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None, None
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -437,7 +465,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
     tools: dict[str, str | None] = {}
-    for binary in ("factory-kit", "hc", "herdr-app", "herdr", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
+    for binary in ("factory-kit", "agy", "hc", "herdr-app", "herdr", "python3", "uv", "git", "gh", "az", "dotnet", "node", "npm"):
         tools[binary] = shutil.which(binary)
 
     claude_dir = Path.home() / ".claude"
@@ -454,9 +482,23 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         if (agy_dir / "agents").exists()
         else []
     )
-    agy_skill = (agy_dir / "skills" / "factory" / "SKILL.md").exists()
+    agy_skill_path = agy_dir / "skills" / "factory" / "SKILL.md"
+    agy_skill = agy_skill_path.exists()
+    agy_skill_symlink = agy_skill_path.is_symlink()
     agy_hooks = (agy_dir / "hooks.json").exists()
     agy_manifest = (agy_dir / "plugin.json").exists()
+    agy_version, agy_hook_ok = _detect_agy_version(tools.get("agy"))
+    agy_warnings: list[str] = []
+    if agy_hook_ok is False:
+        agy_warnings.append(
+            f"Antigravity CLI {agy_version} denies empty PreToolUse hook outputs ({{}}). "
+            "Run `agy update` to upgrade to >= 1.6.0."
+        )
+    if agy_skill_symlink:
+        agy_warnings.append(
+            "Antigravity plugin SKILL.md is a symlink (`agy plugin list` may hide symlinked skills). "
+            "Re-run `factory-kit install --target antigravity`."
+        )
 
     engine = create_db_engine()
     init_db(engine)
@@ -498,7 +540,12 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             "installed": agy_manifest,
             "hooks_installed": agy_hooks,
             "skill_installed": agy_skill,
+            "skill_is_symlink": agy_skill_symlink,
             "agents": agy_agents,
+            "agy_binary": tools.get("agy"),
+            "agy_version": agy_version,
+            "agy_hook_compatible": agy_hook_ok,
+            "warnings": agy_warnings,
         },
         "daemon": daemon_status(),
         "herdr": {k: v for k, v in herdr_status().items() if k != "agents"}

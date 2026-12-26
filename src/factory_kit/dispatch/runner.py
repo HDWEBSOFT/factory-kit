@@ -83,6 +83,64 @@ def _save_terminal_log(target: str, log_path: Path) -> str | None:
     return None
 
 
+def _build_worker_command(
+    *,
+    kind: str,
+    argv: list[str],
+    cwd: Path | str,
+    root_path: Path | str,
+    job_dir: Path | str,
+    trigger_prompt: str,
+    eff_timeout: int,
+) -> tuple[list[str], bool]:
+    """Build the final worker command and return `(effective_argv, is_one_shot)`.
+
+    For Antigravity CLI (`kind == "agy"`), `herdr-core` (`hc`) does not yet detect `agy`'s
+    TUI idle/working state, so Factory Kit runs `agy` non-interactively via `-p` inside `hc`
+    with `--add-dir` access to the job folder and structured JSON output for usage tracking.
+    """
+    cmd = list(argv)
+    if kind != "agy":
+        return cmd, False
+
+    if (
+        "--mode" not in cmd
+        and not any(a.startswith("--mode=") for a in cmd)
+        and "--dangerously-skip-permissions" not in cmd
+    ):
+        cmd.extend(["--mode", "auto"])
+
+    existing_add_dirs: set[str] = set()
+    for idx, tok in enumerate(cmd):
+        if tok == "--add-dir" and idx + 1 < len(cmd):
+            existing_add_dirs.add(str(cmd[idx + 1]))
+        elif tok.startswith("--add-dir="):
+            existing_add_dirs.add(tok.split("=", 1)[1])
+
+    cwd_str = str(cwd)
+    for extra_dir in (str(job_dir), str(root_path)):
+        if extra_dir and extra_dir != cwd_str and extra_dir not in existing_add_dirs:
+            cmd.extend(["--add-dir", extra_dir])
+            existing_add_dirs.add(extra_dir)
+
+    has_print = any(
+        tok in ("-p", "--print", "--prompt") or tok.startswith(("--print=", "--prompt="))
+        for tok in cmd
+    )
+    if not has_print:
+        cmd.extend(["-p", trigger_prompt])
+
+    has_timeout = any(tok == "--print-timeout" or tok.startswith("--print-timeout=") for tok in cmd)
+    if not has_timeout:
+        cmd.extend(["--print-timeout", f"{max(30, int(eff_timeout))}s"])
+
+    has_out_fmt = any(tok == "--output-format" or tok.startswith("--output-format=") for tok in cmd)
+    if not has_out_fmt:
+        cmd.extend(["--output-format", "json"])
+
+    return cmd, True
+
+
 def _wait_worker_boot(
     terminal_addr: str,
     *,
@@ -337,6 +395,19 @@ def dispatch_role(
         f"Write the deliverable to {trigger_out} and write DONE to {trigger_sentinel} when finished."
     )
 
+    eff_cwd_str = str(remote_wt if machine else cwd)
+    eff_root_str = str(remote_paths_map["root"] if remote_paths_map else resolved_root)
+    eff_job_dir_str = str(remote_paths_map["job_dir"] if remote_paths_map else job_dir)
+    worker_argv, is_one_shot = _build_worker_command(
+        kind=str(role_plan["kind"]),
+        argv=argv,
+        cwd=eff_cwd_str,
+        root_path=eff_root_str,
+        job_dir=eff_job_dir_str,
+        trigger_prompt=trigger_prompt,
+        eff_timeout=eff_timeout,
+    )
+
     if dry_run:
         return {
             "ok": True,
@@ -348,9 +419,10 @@ def dispatch_role(
             "profile": plan["profile"],
             "runtime": runtime_id,
             "kind": role_plan["kind"],
+            "one_shot": is_one_shot,
             "machine": machine,
-            "argv": argv,
-            "cwd": str(remote_wt if machine else cwd),
+            "argv": worker_argv,
+            "cwd": eff_cwd_str,
             "terminal_name": slug_safe,
             "brief_path": str(brief_path),
             "remote_brief_path": remote_brief_path,
@@ -377,6 +449,7 @@ def dispatch_role(
     blocked_notified = False
     slot_used: int | None = None
     commits_pulled: int | None = None
+    agy_raw_output = ""
 
     with acquire_dispatch_slot(store.project_name, job_id, norm_role, runtime_id) as slot:
         slot_used = slot
@@ -416,22 +489,23 @@ def dispatch_role(
             spawned = spawn_worker_terminal(
                 name=slug_safe,
                 cwd=spawn_cwd,
-                argv=argv,
+                argv=worker_argv,
                 machine=hc_machine,
                 labels=labels,
                 show_tab=eff_show_tab,
             )
             terminal_addr = str(spawned["address"])
 
-            blocked_notified = _wait_worker_boot(
-                terminal_addr,
-                startup_timeout=startup_timeout,
-                project_name=store.project_name,
-                job_id=job_id,
-                norm_role=norm_role,
-                runtime_id=runtime_id,
-            )
-            send_terminal_text(terminal_addr, trigger_prompt)
+            if not is_one_shot:
+                blocked_notified = _wait_worker_boot(
+                    terminal_addr,
+                    startup_timeout=startup_timeout,
+                    project_name=store.project_name,
+                    job_id=job_id,
+                    norm_role=norm_role,
+                    runtime_id=runtime_id,
+                )
+                send_terminal_text(terminal_addr, trigger_prompt)
 
             deadline = time.monotonic() + eff_timeout
             while True:
@@ -529,6 +603,11 @@ def dispatch_role(
         finally:
             saved_log: str | None = None
             if terminal_addr:
+                if role_plan["kind"] == "agy" and final_status == "completed":
+                    try:
+                        agy_raw_output = str(read_agent_output(terminal_addr, lines=250).get("text") or "")
+                    except HerdrError:
+                        agy_raw_output = ""
                 if final_status != "completed":
                     saved_log = _save_terminal_log(terminal_addr, log_path)
                 if close_pane:
@@ -540,7 +619,29 @@ def dispatch_role(
     finished_at = utc_now_iso()
 
     usage_summary: dict[str, Any] | None = None
-    if not machine and role_plan["kind"] in ("claude", "codex", "pi"):
+    if role_plan["kind"] == "agy" and agy_raw_output:
+        try:
+            from factory_kit.token_usage.store import record_agy_dispatch_usage
+
+            usage_payload = record_agy_dispatch_usage(
+                resolved_root,
+                job_id,
+                role=norm_role,
+                round_num=eff_round,
+                agy_output_text=agy_raw_output,
+                argv=worker_argv,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+            if usage_payload and usage_payload.get("summary", {}).get("total_tokens", 0) > 0:
+                usage_summary = {
+                    "total_tokens": usage_payload["summary"]["total_tokens"],
+                    "estimated_cost_usd": usage_payload["summary"]["estimated_cost_usd"],
+                    "models": usage_payload["summary"]["models"],
+                }
+        except Exception:
+            pass
+    elif not machine and role_plan["kind"] in ("claude", "codex", "pi"):
         try:
             from factory_kit.token_usage.store import collect_for_dispatch
 

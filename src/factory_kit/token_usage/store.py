@@ -6,6 +6,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,6 +23,7 @@ from factory_kit.token_usage.models import (
     summarize_records,
 )
 from factory_kit.token_usage.pi import collect_pi_turns
+from factory_kit.token_usage.pricing import estimate_cost_usd
 
 # Schema v2 uses strict session/subagent ownership attribution (no raw tool_result grep).
 # Legacy v1 files are automatically rebuilt cleanly during `collect_for_job`.
@@ -217,6 +219,114 @@ def collect_for_dispatch(
         )
 
     return upsert_job_usage_records(root, job_id, collected_records)
+
+
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
+def _extract_agy_json_payload(raw_output: str) -> dict[str, Any] | None:
+    """Extract the trailing JSON object emitted by `agy -p --output-format json`."""
+    if not raw_output:
+        return None
+    cleaned = _ANSI_RE.sub("", raw_output).replace("\r\n", "\n").replace("\r", "\n")
+    for line in reversed(cleaned.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+
+    # Fallback for PTY column-wrapped single-line JSON output
+    decoder = json.JSONDecoder()
+    idx = cleaned.rfind('{"conversation_id"')
+    if idx == -1:
+        idx = cleaned.rfind("{")
+    if idx != -1:
+        tail = cleaned[idx:]
+        for candidate in (tail.replace("\n", ""), tail.replace("\n", " ")):
+            try:
+                obj, _end = decoder.raw_decode(candidate)
+                if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _extract_model_from_argv(argv: list[str] | None, default: str = "antigravity-auto") -> str:
+    args = list(argv or [])
+    for idx, token in enumerate(args):
+        if token == "--model" and idx + 1 < len(args) and str(args[idx + 1]).strip():
+            return str(args[idx + 1]).strip()
+        if token.startswith("--model=") and token.split("=", 1)[1].strip():
+            return token.split("=", 1)[1].strip()
+    return default
+
+
+def record_agy_dispatch_usage(
+    root: Path,
+    job_id: str,
+    *,
+    role: str,
+    round_num: int,
+    agy_output_text: str,
+    argv: list[str] | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+) -> dict[str, Any] | None:
+    """Parse JSON output from a one-shot `agy -p --output-format json` dispatch and persist usage."""
+    parsed = _extract_agy_json_payload(agy_output_text)
+    if not parsed:
+        return None
+    usage = parsed.get("usage")
+    if not isinstance(usage, dict):
+        return None
+
+    input_tokens = max(0, int(usage.get("input_tokens") or 0))
+    cache_read_tokens = max(0, int(usage.get("cache_read_tokens") or 0))
+    output_tokens = max(0, int(usage.get("output_tokens") or 0))
+    reasoning_tokens = max(0, int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0))
+    if input_tokens + cache_read_tokens + output_tokens <= 0:
+        return None
+
+    norm_role = normalize_usage_role(role)
+    model = _extract_model_from_argv(argv)
+    session_id = str(parsed.get("conversation_id") or "").strip()
+    turns = max(1, int(parsed.get("num_turns") or 1))
+    overrides = get_pricing_overrides()
+    cost_usd, pricing_source = estimate_cost_usd(
+        model=model,
+        input_tokens=input_tokens,
+        cache_write_tokens=0,
+        cache_read_tokens=cache_read_tokens,
+        output_tokens=output_tokens,
+        overrides=overrides,
+    )
+    record_key = f"agy:{session_id or f'r{round_num}-{norm_role}'}:r{int(round_num)}:{norm_role}:{model}"
+    rec = UsageRecord(
+        record_key=record_key,
+        runtime="agy",
+        model=model,
+        provider="antigravity",
+        role=norm_role,
+        round=int(round_num),
+        session_id=session_id,
+        input_tokens=input_tokens,
+        cache_write_tokens=0,
+        cache_read_tokens=cache_read_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        turn_count=turns,
+        estimated_cost_usd=cost_usd,
+        pricing_source=pricing_source,
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+    return upsert_job_usage_records(root, job_id, [rec], replace=False)
 
 
 def _read_board_context(root: Path, job_id: str) -> tuple[dict[str, Any] | None, frozenset[str]]:
