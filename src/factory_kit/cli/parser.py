@@ -11,6 +11,7 @@ from factory_kit.adapters.tracker.base import TrackerError
 from factory_kit.cli.common import parse_bool_flag
 from factory_kit.cli.routing_cmds import cmd_dispatch, cmd_machines, cmd_plan_route, cmd_set_route
 from factory_kit.cli.setup_cmds import (
+    cmd_cleanup,
     cmd_daemon,
     cmd_doctor,
     cmd_herdr,
@@ -26,7 +27,7 @@ from factory_kit.cli.setup_cmds import (
     cmd_version,
 )
 from factory_kit.cli.tracker_cmds import cmd_sync, cmd_tracker
-from factory_kit.cli.usage_cmds import cmd_usage, cmd_usage_hook
+from factory_kit.cli.usage_cmds import cmd_usage, cmd_usage_hook, cmd_usage_scan
 from factory_kit.cli.verify_cmds import cmd_verify, cmd_verify_suite
 from factory_kit.cli.workflow_cmds import (
     cmd_add_check,
@@ -147,7 +148,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_us.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_uh = sub.add_parser("usage-hook", help="Internal Stop/SubagentStop hook handler capturing token usage from stdin")
-    p_uh.add_argument("--runtime", choices=("claude",), default="claude")
+    p_uh.add_argument("--runtime", choices=("claude", "antigravity", "agy"), default="claude")
+
+    p_usc = sub.add_parser("usage-scan", help="Internal: scan local runtime transcripts for one dispatch and emit JSON records")
+    p_usc.add_argument("--kind", required=True, choices=("claude", "codex", "pi", "agy"))
+    p_usc.add_argument("--cwd", required=True)
+    p_usc.add_argument("--role", required=True)
+    p_usc.add_argument("--round", type=int, default=0)
+    p_usc.add_argument("--job-id")
+    p_usc.add_argument("--since")
+    p_usc.add_argument("--until")
+
+    p_cl = sub.add_parser("cleanup", help="Safely remove merged local (and optional remote) factory worktrees")
+    p_cl.add_argument("--project", help="Target one registered project slug")
+    p_cl.add_argument("--all-projects", action="store_true", help="Clean across all registered projects")
+    p_cl.add_argument("--include-failed", action="store_true", help="Also remove worktrees of failed jobs")
+    p_cl.add_argument("--remote", action="store_true", help="Also prune completed fk-dispatch-* worktrees on online remote machines")
+    p_cl.add_argument("--delete-branches", action="store_true", help="Also safe-delete merged local factory/* branches (`git branch -d`)")
+    p_cl.add_argument("--dry-run", action="store_true", help="Preview what would be removed without making changes")
+    p_cl.add_argument("--json", action="store_true", help="Output structured JSON")
 
     p_lc = sub.add_parser("list-checks", help="List open/failed manual checks across projects")
     p_lc.add_argument("--project")
@@ -417,6 +436,8 @@ DISPATCH = {
     "stats": cmd_stats,
     "usage": cmd_usage,
     "usage-hook": cmd_usage_hook,
+    "usage-scan": cmd_usage_scan,
+    "cleanup": cmd_cleanup,
     "list-checks": cmd_list_checks,
     "init-job": cmd_init_job,
     "plan-route": cmd_plan_route,

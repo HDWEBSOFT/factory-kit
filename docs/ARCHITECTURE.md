@@ -142,16 +142,16 @@ Every major domain in `src/factory_kit/` is organized as a focused package with 
 | `src/factory_kit/adapters/herdr/` | Herdr CLI bridge powered by `herdr-core` (`hc` + `herdr-app`) (`core.py`, `notify.py`, `agents.py`, `terminals.py`, `remote.py`). |
 | `src/factory_kit/adapters/tracker/` | Deterministic ticket tracker adapters (`base.py`, `registry.py`, `clickup.py`, `monday.py`). |
 | `src/factory_kit/adapters/forge.py` | GitHub (`gh`) and Azure DevOps (`az`) PR status synchronization. |
-| `src/factory_kit/dispatch/` | Multi-runtime routing preflight (`routing.py`), brief rendering (`brief.py`), worker execution loop including one-shot `agy -p` (`runner.py`), and worker slot locking (`slots.py`). |
+| `src/factory_kit/dispatch/` | Multi-runtime routing preflight (`routing.py`), brief rendering (`brief.py`), worker execution loop including one-shot `agy -p` (`runner.py`), and per-machine worker slot locking (`slots.py`). |
 | `src/factory_kit/remote/` | Remote machine config & health (`machines.py`), incremental git bundle push/pull & warm worktrees (`git_sync.py`), and remote verify orchestration (`verify.py`). |
-| `src/factory_kit/token_usage/` | Schema v2 token/cost accounting (`models.py`, `pricing.py`, `store.py`, `queries.py`, `hooks.py`) with parsers for `claude.py`, `codex.py`, `pi.py`, and `agy` print-mode JSON. |
+| `src/factory_kit/token_usage/` | Schema v2 token/cost accounting (`models.py`, `pricing.py`, `store.py`, `queries.py`, `hooks.py`, `remote_collect.py`) with parsers for `claude.py`, `codex.py`, `pi.py`, and `agy.py` (Antigravity App/CLI/IDE transcripts + `agy -p` JSON). |
 | `src/factory_kit/tracker_sync/` | Provider-neutral ADR/spec push (`engine.py`), Markdown rendering (`render.py`), persistent link tracking (`links.py`), and ticket-to-job intake (`pull.py`). |
 | `src/factory_kit/ingest.py` | File-locked `RepoBoardStore` (`board.json`, `events.jsonl`) and incremental DB ingestor. |
 | `src/factory_kit/db/` | SQLAlchemy 2 ORM (`models.py`), WAL SQLite / PostgreSQL engine + additive column checks (`session.py`), and Alembic migrations (`alembic/versions/`). |
 | `src/factory_kit/server/` | FastAPI app (`app.py`), routes (`routes_projects.py`, `routes_jobs.py`, `routes_agents.py`), SSE/watchfiles context (`watchers.py`), serializers (`serializers.py`), schemas (`schemas.py`), and local CSRF guards (`security.py`). |
 | `src/factory_kit/guard.py` | Cross-runtime `PreToolUse` safety guardrail for Claude Code and Antigravity. |
 | `src/factory_kit/verify_queue.py` | Kernel `fcntl.flock` verify slot queue scoped per machine (`local` or `machine-<id>`). |
-| `src/factory_kit/backlog.py`, `search.py`, `daemon.py`, `herdr_mod.py`, `version.py` | Backlog/ADR parser, full-text artifact search, macOS `launchd` daemon manager, Herdr GPUI Companion Mod installer, and local/remote version checker. |
+| `src/factory_kit/cleanup.py`, `backlog.py`, `search.py`, `daemon.py`, `herdr_mod.py`, `version.py` | Safe local/remote worktree cleanup, backlog/ADR parser, full-text artifact search, macOS `launchd` daemon manager, Herdr GPUI Companion Mod installer, and local/remote version checker. |
 | `src/factory_kit/templates/` | Installed Claude Code & Antigravity skills, subagents, ADR templates, `project.md` templates, and `herdr_mod/` assets. |
 | `web/` | React + TypeScript + Vite dashboard SPA (`BoardView`, `BacklogView`, `ChecksView`, `AnalyticsView`, `JobDrawer`, `SearchModal`). |
 
@@ -193,9 +193,9 @@ Every major domain in `src/factory_kit/` is organized as a focused package with 
 
 - **Schema v2 strict ownership:** Each job's `usage.json` stores deduplicated `UsageRecord` rows keyed by `(runtime, session, agent, round, role, model)` with separate `input_tokens`, `cache_write_tokens`, `cache_read_tokens`, `output_tokens`, and `reasoning_tokens`.
 - **Sources:**
-  - **Claude Code:** `Stop` / `SubagentStop` hooks (`factory-kit usage-hook`) plus transcript scanning in `claude.py` (strict worktree/subagent ownership — no raw text grep).
-  - **Codex & Pi (`hd-agent`):** Local session transcript parsers (`codex.py`, `pi.py`) triggered on dispatch completion and workflow milestones.
-  - **Antigravity CLI (`agy`):** Parsed directly from `agy -p --output-format json` output (`record_agy_dispatch_usage()` in `store.py`).
+  - **Claude Code:** `Stop` / `SubagentStop` hooks (`factory-kit usage-hook --runtime claude`) plus transcript scanning in `claude.py` (reads sibling `agent-<id>.meta.json` `agentType` with strict worktree/subagent ownership).
+  - **Codex & Pi (`hd-agent`):** Local session transcript parsers (`codex.py`, `pi.py`) plus remote `factory-kit usage-scan` collection (`remote_collect.py`) for remote `hc` workers.
+  - **Antigravity (App, CLI `agy`, IDE):** `Stop` hook (`factory-kit usage-hook --runtime antigravity`), brain transcript scanning (`agy.py`, linking parent `invoke_subagent` `TypeName` to subagent conversations), and one-shot `agy -p --output-format json` capture (`record_agy_dispatch_usage()` in `store.py`).
 - **Pricing precedence (`pricing.py`):** Explicit `[pricing."<model>"]` overrides in `~/.factory-kit/config.toml` → runtime-reported USD cost → built-in USD/1M table → `unpriced` (`0.0`).
 
 ---

@@ -15,6 +15,7 @@ from factory_kit.db.session import create_db_engine, init_db, session_scope
 from factory_kit.ingest import ingest_all, ingest_project
 from factory_kit.token_usage.hooks import run_usage_hook_stdin
 from factory_kit.token_usage.queries import aggregate_usage_stats, summarize_job_usage_detail
+from factory_kit.token_usage.remote_collect import scan_local_dispatch_usage
 from factory_kit.token_usage.store import collect_for_job
 
 
@@ -38,6 +39,20 @@ def format_usd(amount: float) -> str:
 
 def cmd_usage_hook(args: argparse.Namespace) -> int:
     return run_usage_hook_stdin(runtime=str(getattr(args, "runtime", "claude") or "claude"))
+
+
+def cmd_usage_scan(args: argparse.Namespace) -> int:
+    records = scan_local_dispatch_usage(
+        runtime_kind=str(args.kind),
+        cwd=Path(args.cwd),
+        role=str(args.role),
+        round_num=int(args.round or 0),
+        job_id=getattr(args, "job_id", None),
+        since_ts=getattr(args, "since", None),
+        until_ts=getattr(args, "until", None),
+    )
+    print(json.dumps({"ok": True, "records": [r.to_dict() for r in records]}))
+    return 0
 
 
 def cmd_usage(args: argparse.Namespace) -> int:

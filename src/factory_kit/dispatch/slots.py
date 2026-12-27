@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -13,11 +14,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from factory_kit.config import get_dispatch_config, get_home_dir, utc_now_iso
+from factory_kit.config import get_dispatch_config, get_home_dir, get_machines_config, utc_now_iso
 
 
-def get_dispatch_slots_dir() -> Path:
-    return get_home_dir() / "dispatch-slots"
+def get_dispatch_slots_dir(machine: str | None = None) -> Path:
+    base = get_home_dir() / "dispatch-slots"
+    if machine:
+        safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(machine).strip()).strip("-") or "remote"
+        return base / f"machine-{safe}"
+    return base
 
 
 def _pid_alive(pid: int) -> bool:
@@ -64,24 +69,29 @@ def _mutate_slots_state(slots_dir: Path, fn: Callable[[dict[str, Any]], dict[str
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def get_dispatch_queue_state() -> dict[str, Any]:
+def get_dispatch_queue_state(machine: str | None = None) -> dict[str, Any]:
     try:
-        cfg = get_dispatch_config()
+        if machine:
+            m_cfg = get_machines_config().get(machine) or {}
+            max_workers = max(1, int(m_cfg.get("dispatch_max_workers") or 2))
+        else:
+            cfg = get_dispatch_config()
+            max_workers = max(1, int(cfg.get("max_active_workers") or 2))
     except Exception:
-        cfg = {}
-    max_workers = max(1, int(cfg.get("max_active_workers") or 2))
-    state_path = get_dispatch_slots_dir() / "state.json"
+        max_workers = 2
+    state_path = get_dispatch_slots_dir(machine=machine) / "state.json"
     try:
         if not state_path.exists():
-            return {"max_active_workers": max_workers, "active": [], "queued": []}
+            return {"machine": machine, "max_active_workers": max_workers, "active": [], "queued": []}
         data = _read_slots_state_unlocked(state_path)
         return {
+            "machine": machine,
             "max_active_workers": max_workers,
             "active": data["active"],
             "queued": data["queued"],
         }
     except OSError:
-        return {"max_active_workers": max_workers, "active": [], "queued": []}
+        return {"machine": machine, "max_active_workers": max_workers, "active": [], "queued": []}
 
 
 @contextmanager
@@ -91,24 +101,30 @@ def acquire_dispatch_slot(
     role: str,
     runtime_id: str,
     *,
+    machine: str | None = None,
     max_active_workers: int | None = None,
     poll_ms: int | None = None,
 ) -> Iterator[int | None]:
-    """Acquire one of N global Herdr dispatch worker slots using kernel fcntl.flock."""
+    """Acquire one of N Herdr dispatch worker slots (isolated per machine) using kernel fcntl.flock."""
 
     def _limits(prev_max: int = 2, prev_poll: float = 1.0) -> tuple[int, float]:
         if max_active_workers is not None and poll_ms is not None:
             return max(1, int(max_active_workers)), max(0.05, int(poll_ms) / 1000.0)
         try:
             cfg = get_dispatch_config()
+            if machine:
+                m_cfg = get_machines_config().get(machine) or {}
+                default_workers = int(m_cfg.get("dispatch_max_workers") or 2)
+            else:
+                default_workers = int(cfg.get("max_active_workers") or 2)
         except Exception:
             return prev_max, prev_poll
-        m = max(1, int(max_active_workers if max_active_workers is not None else (cfg.get("max_active_workers") or 2)))
+        m = max(1, int(max_active_workers if max_active_workers is not None else default_workers))
         p = max(0.05, int(poll_ms if poll_ms is not None else (cfg.get("queue_poll_ms") or 1000)) / 1000.0)
         return m, p
 
     slots_count, poll_s = _limits()
-    slots_dir = get_dispatch_slots_dir()
+    slots_dir = get_dispatch_slots_dir(machine=machine)
     token = secrets.token_hex(6)
     pid = os.getpid()
     queued_at = utc_now_iso()
@@ -168,10 +184,11 @@ def acquire_dispatch_slot(
             now_m = time.monotonic()
             if now_m - last_log_ts >= 15.0:
                 last_log_ts = now_m
-                st = get_dispatch_queue_state()
+                st = get_dispatch_queue_state(machine=machine)
                 holders = ", ".join(f"{e.get('job_id')}:{e.get('role')}" for e in st["active"]) or "another worker"
+                target_label = f"remote '{machine}'" if machine else "local"
                 print(
-                    f"[dispatch-queue] Waiting for worker slot (max={slots_count}, active: {holders})",
+                    f"[dispatch-queue] Waiting for {target_label} worker slot (max={slots_count}, active: {holders})",
                     file=sys.stderr,
                     flush=True,
                 )

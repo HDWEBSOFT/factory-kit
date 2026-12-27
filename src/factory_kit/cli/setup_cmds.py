@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from factory_kit import __version__
 from factory_kit.adapters.herdr import herdr_status
+from factory_kit.cleanup import cleanup_all_projects, cleanup_repo_worktrees
 from factory_kit.cli.common import _ensure_git_info_exclude, _format_duration, _resolve_repo_for_cli, _templates_root
 from factory_kit.config import (
     build_repo_config_dict,
@@ -35,6 +36,7 @@ from factory_kit.daemon import (
 )
 from factory_kit.db.models import Job, JobArtifact, JobCheck, JobTokenUsage, Project
 from factory_kit.db.session import create_db_engine, init_db, session_scope
+from factory_kit.dispatch.slots import get_dispatch_queue_state
 from factory_kit.herdr_mod import herdr_mod_status, install_herdr_mod, uninstall_herdr_mod
 from factory_kit.ingest import ingest_all, ingest_project, sync_projects_from_config
 from factory_kit.search import search_artifacts
@@ -367,6 +369,11 @@ def _install_antigravity(plugin_dir: Path, tmpl_root: Path, hook_cmd: str, dry_r
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     agy_hook_cmd = hook_cmd if "--runtime" in hook_cmd else f"{hook_cmd} --runtime antigravity"
+    agy_usage_hook_cmd = (
+        hook_cmd.replace(" guard", " usage-hook --runtime antigravity", 1)
+        if " guard" in hook_cmd
+        else "factory-kit usage-hook --runtime antigravity"
+    )
     hooks_cfg = {
         "factory-kit-guard": {
             "PreToolUse": [
@@ -381,10 +388,20 @@ def _install_antigravity(plugin_dir: Path, tmpl_root: Path, hook_cmd: str, dry_r
                     ],
                 }
             ]
-        }
+        },
+        "factory-kit-usage": {
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": agy_usage_hook_cmd,
+                    "timeout": 10,
+                }
+            ]
+        },
     }
     hooks_path = plugin_dir / "hooks.json"
     actions.append({"kind": "hook", "dst": str(hooks_path), "command": agy_hook_cmd})
+    actions.append({"kind": "usage-hook", "dst": str(hooks_path), "command": agy_usage_hook_cmd})
     if not dry_run:
         plugin_dir.mkdir(parents=True, exist_ok=True)
         hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
@@ -552,6 +569,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         | {"agent_count": len(herdr_status().get("agents", []))},
         "herdr_mod": herdr_mod_status(),
         "verify_queue": get_verify_queue_state(),
+        "dispatch_queue": get_dispatch_queue_state(),
         "tools": tools,
     }
     print(json.dumps(report, indent=2))
@@ -774,6 +792,71 @@ def cmd_list_checks(args: argparse.Namespace) -> int:
         print(f"  - [{item['status']}] {item['ac']}: {item['text']}")
         if item["how"]:
             print(f"    how: {item['how']}")
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    include_failed = bool(getattr(args, "include_failed", False))
+    include_remote = bool(getattr(args, "remote", False))
+    delete_branches = bool(getattr(args, "delete_branches", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+
+    if getattr(args, "all_projects", False):
+        out = cleanup_all_projects(
+            include_failed=include_failed,
+            include_remote=include_remote,
+            delete_branches=delete_branches,
+            dry_run=dry_run,
+        )
+        if as_json:
+            print(json.dumps(out, indent=2))
+            return 0
+        tag = " [DRY-RUN]" if dry_run else ""
+        print(
+            f"Factory Kit cleanup{tag}: {out['total_local_removed']} local worktree(s), "
+            f"{out['total_remote_removed']} remote worktree(s), "
+            f"{out['total_branches_deleted']} branch(es)."
+        )
+        for p in out["projects"]:
+            rem_cnt = sum(len(m["removed"]) for m in p["remote"])
+            if p["local_removed"] or p["local_skipped"] or rem_cnt or p["branches_deleted"] or p["errors"]:
+                print(
+                    f"  [{p['project']}] local_removed={len(p['local_removed'])} "
+                    f"local_skipped={len(p['local_skipped'])} remote_removed={rem_cnt} "
+                    f"branches_deleted={len(p['branches_deleted'])}"
+                )
+        return 0
+
+    root = _resolve_repo_for_cli(args.root, getattr(args, "project", None))
+    out = cleanup_repo_worktrees(
+        root,
+        include_failed=include_failed,
+        include_remote=include_remote,
+        delete_branches=delete_branches,
+        dry_run=dry_run,
+    )
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return 0
+    tag = " [DRY-RUN]" if dry_run else ""
+    rem_cnt = sum(len(m["removed"]) for m in out["remote"])
+    print(
+        f"Cleanup{tag} ({root.name}): local_removed={len(out['local_removed'])}, "
+        f"local_skipped={len(out['local_skipped'])}, remote_removed={rem_cnt}, "
+        f"branches_deleted={len(out['branches_deleted'])}"
+    )
+    for item in out["local_removed"]:
+        print(f"  - local worktree: {item['job_id']} ({item['stage']})")
+    for item in out["local_skipped"]:
+        print(f"  ! skipped local: {item['job_id']} ({item['reason']})")
+    for m in out["remote"]:
+        for item in m["removed"]:
+            print(f"  - remote [{m['machine']}]: {item['job_id']} ({item['stage']})")
+        for err in m["errors"]:
+            print(f"  ! remote [{m['machine']}] error: {err}")
+    for err in out["errors"]:
+        print(f"  ! error: {err}")
     return 0
 
 

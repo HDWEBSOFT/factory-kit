@@ -138,6 +138,7 @@ def inspect_all_machines(root: Path | None = None) -> dict[str, Any]:
                 "global_configured": mid in g_machines,
                 "project_root_path": p.get("root_path"),
                 "verify_max_concurrent": g.get("verify_max_concurrent"),
+                "dispatch_max_workers": g.get("dispatch_max_workers"),
                 "pytest_workers": g.get("pytest_workers"),
                 "vitest_workers": g.get("vitest_workers"),
                 "fallback_to_local": bool(g.get("fallback_to_local", False)),

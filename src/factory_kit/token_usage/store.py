@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from factory_kit.config import get_pricing_overrides, utc_now_iso
+from factory_kit.token_usage.agy import collect_agy_turns
 from factory_kit.token_usage.claude import collect_claude_turns
 from factory_kit.token_usage.codex import collect_codex_turns
 from factory_kit.token_usage.models import (
@@ -442,8 +443,9 @@ def collect_for_job(
     claude_projects_dir: Path | None = None,
     codex_sessions_dir: Path | None = None,
     pi_sessions_dir: Path | None = None,
+    agy_brain_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Scan Claude Code, Codex, and Pi transcripts for a job and persist `usage.json`."""
+    """Scan Claude Code, Codex, Pi, and Antigravity transcripts for a job and persist `usage.json`."""
     resolved_root = root.expanduser().resolve()
     job_obj, known_jobs = _read_board_context(resolved_root, job_id)
     job = job_obj or {}
@@ -519,11 +521,12 @@ def collect_for_job(
                 claimed_slices.add((rec.runtime, rec.session_id, rec.agent_id))
             records.extend(agg)
 
-    # 2. General scan across Claude, Codex, and Pi for worktree + strictly-owned repo-root sessions
+    # 2. General scan across Claude, Codex, Pi, and Antigravity for worktree + strictly-owned repo-root sessions
     for collector_fn, kw_dir_name, custom_dir in (
         (collect_claude_turns, "claude_projects_dir", claude_projects_dir),
         (collect_codex_turns, "codex_sessions_dir", codex_sessions_dir),
         (collect_pi_turns, "pi_sessions_dir", pi_sessions_dir),
+        (collect_agy_turns, "agy_brain_dirs", agy_brain_dirs),
     ):
         kwargs: dict[str, Any] = {
             "worktree": wt_path,

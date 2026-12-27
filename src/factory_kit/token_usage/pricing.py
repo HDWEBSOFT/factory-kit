@@ -54,6 +54,13 @@ DEFAULT_MODEL_PRICING: tuple[tuple[str, ModelPrice], ...] = (
     ("o3", ModelPrice(2.00, 2.00, 0.50, 8.00)),
     ("o4-mini", ModelPrice(1.10, 1.10, 0.275, 4.40)),
     # Google Gemini family
+    ("gemini-4-carbon", ModelPrice(4.0, 4.0, 0.20, 20.0)),
+    ("gemini-carbon", ModelPrice(4.0, 4.0, 0.20, 20.0)),
+    ("gemini-4-neon", ModelPrice(3.0, 3.0, 0.15, 15.0)),
+    ("gemini-neon", ModelPrice(3.0, 3.0, 0.15, 15.0)),
+    ("gemini-4-hydrogen", ModelPrice(1.50, 1.50, 0.075, 7.50)),
+    ("gemini-hydrogen", ModelPrice(1.50, 1.50, 0.075, 7.50)),
+    ("gemini-helium", ModelPrice(1.50, 1.50, 0.075, 7.50)),
     ("gemini-3.1-pro", ModelPrice(1.25, 1.25, 0.31, 10.0)),
     ("gemini-3-pro", ModelPrice(1.25, 1.25, 0.31, 10.0)),
     ("gemini-2.5-pro", ModelPrice(1.25, 1.25, 0.31, 10.0)),

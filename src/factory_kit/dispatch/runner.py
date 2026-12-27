@@ -451,7 +451,7 @@ def dispatch_role(
     commits_pulled: int | None = None
     agy_raw_output = ""
 
-    with acquire_dispatch_slot(store.project_name, job_id, norm_role, runtime_id) as slot:
+    with acquire_dispatch_slot(store.project_name, job_id, norm_role, runtime_id, machine=machine) as slot:
         slot_used = slot
         try:
             spawn_cwd: Path | str = cwd
@@ -656,6 +656,29 @@ def dispatch_role(
                 finished_at=finished_at,
             )
             if usage_payload.get("summary", {}).get("total_tokens", 0) > 0:
+                usage_summary = {
+                    "total_tokens": usage_payload["summary"]["total_tokens"],
+                    "estimated_cost_usd": usage_payload["summary"]["estimated_cost_usd"],
+                    "models": usage_payload["summary"]["models"],
+                }
+        except Exception:
+            pass
+    elif machine and remote_machine_info and role_plan["kind"] in ("claude", "codex", "pi"):
+        try:
+            from factory_kit.token_usage.remote_collect import collect_remote_dispatch_usage
+
+            usage_payload = collect_remote_dispatch_usage(
+                resolved_root,
+                job_id,
+                machine_info=remote_machine_info,
+                runtime_kind=str(role_plan["kind"]),
+                role=norm_role,
+                round_num=eff_round,
+                remote_cwd=eff_cwd_str,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+            if usage_payload and usage_payload.get("summary", {}).get("total_tokens", 0) > 0:
                 usage_summary = {
                     "total_tokens": usage_payload["summary"]["total_tokens"],
                     "estimated_cost_usd": usage_payload["summary"]["estimated_cost_usd"],
