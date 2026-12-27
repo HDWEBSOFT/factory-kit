@@ -31,6 +31,9 @@ _CREATED_SUBAGENT_CONV_RE = re.compile(r'"conversationId"\s*:\s*"([^"]+)"')
 _CREATED_SUBAGENT_WS_RE = re.compile(r'"workspaceUris"\s*:\s*\[([^\]]*)\]', re.DOTALL)
 _FILE_URI_RE = re.compile(r'"file://([^"]+)"')
 _INIT_JOB_SLUG_RE = re.compile(r"\binit-job\b[^\n;|&]*?--slug\s+(?:[\"']?)([A-Za-z0-9][A-Za-z0-9._-]*)")
+_GIT_WORKTREE_ADD_RE = re.compile(
+    r"\bgit\b[^\n;|&]*\bworktree\s+add\b[^\n;|&]*\.worktrees/([A-Za-z0-9][A-Za-z0-9._-]*)"
+)
 _SLASH_AGY_FACTORY_RE = re.compile(
     r"/(?:factory-kit:)?factory\s+([^\n<]+)",
     re.IGNORECASE,
@@ -401,7 +404,7 @@ def _detect_agy_job_signal_in_step(
                         slug = _clean_job_candidate(m_slug.group(1))
                         if slug in slug_map:
                             return slug_map[slug]
-                m_wt = _JOB_PATH_RE.search(cmd.replace("\\", "/"))
+                m_wt = _GIT_WORKTREE_ADD_RE.search(cmd.replace("\\", "/"))
                 if m_wt:
                     cand = _clean_job_candidate(m_wt.group(1))
                     if known_jobs is None or cand in known_jobs:

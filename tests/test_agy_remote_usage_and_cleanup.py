@@ -228,6 +228,38 @@ def _make_agy_brain_fixture(tmp_path: Path, repo: Path, job_id: str, slug: str) 
             },
         ],
     )
+    # Unrelated debugging conversation running read-only `ls` / `factory-kit usage` on job dir -> must be excluded
+    _write_jsonl(
+        brain_dir / "debug-conv-999" / ".system_generated" / "logs" / "transcript.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-26T23:15:00Z",
+                "content": "<USER_REQUEST>Check why usage is missing</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T23:15:05Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 50000,
+                "cache_read_tokens": 500000,
+                "output_tokens": 2000,
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": f'"ls -la {repo}/factory/jobs/{job_id}/"'},
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": f'"factory-kit --root {repo} usage {job_id} --sync --json"'},
+                    },
+                ],
+            },
+        ],
+    )
+
     return brain_dir, parent_path, spec_path, builder_path
 
 
