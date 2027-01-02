@@ -162,7 +162,7 @@ base_branch = "origin/dev"
 
 Large repositories can keep per-task verification fast by opting into `"scope": "affected"` in `factory/config.json`, while running full regression suites explicitly on demand (locally or on a remote `hc` machine):
 
-- **`python-ts`**: runs full `ruff check` / `ruff format --check` and `npm run lint` / `type-check`, then selects affected `pytest` files via static Python AST reverse-import graph + word-boundary stem/migration matching and runs `npx vitest related --run --passWithNoTests` for `frontend`.
+- **`python-ts`**: runs full `ruff check` / `ruff format --check` and `npm run lint` / `type-check`, checks the format of the changed `frontend` files when `package.json` has a Prettier `format:check` script, then selects affected `pytest` files via static Python AST reverse-import graph + word-boundary stem/migration matching and runs `npx vitest related --run --passWithNoTests` for `frontend`.
 - **`dotnet`**: always runs `dotnet build <solution> --no-restore`, then filters `dotnet test --no-build --filter` to C# test classes referencing changed types, fixtures, or stems.
 - **`node-ts`** *(Vitest monorepos)*: runs only workspaces whose `watch_globs` match the diff, using fast static 2-hop ESM/TS reverse-import graph + stem matching (`npx vitest run <targets>`), while preserving workspace `env` and `pre_checks`.
 - **Repo-local verifier (`factory/cli.py`)**: forwards `--full`, `--affected`, and `--standalone-out` seamlessly.

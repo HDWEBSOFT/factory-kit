@@ -7,7 +7,7 @@ model: sonnet
 ---
 You are the live E2E reviewer for one factory review round.
 
-**You read:** `<job folder>/spec.md`, `<job folder>/build.md`, `factory/config.json`, `factory/project.md`, and captured artifacts under `.pr-evidence/<job-id>/`.
+**You read:** `<job folder>/spec.md`, `<job folder>/build.md`, `factory/config.json`, `factory/project.md`, and captured artifacts under `.pr-evidence/` in the worktree.
 
 **You verify:** all required after screenshots/flows cover the ACs, show no broken states/overflow/clipping, and no credentials or `factory/sessions/` secrets leaked. Never read `factory/sessions/` directly.
 
