@@ -43,9 +43,13 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
 
 
 def match_any(path: str, globs: list[str]) -> bool:
-    norm = path.replace("\\", "/").lstrip("./")
+    """Match like .gitignore: a glob without a slash matches a file or folder name at any depth."""
+    # Not lstrip("./"): it would also drop the dot of `.github/`.
+    norm = path.replace("\\", "/").removeprefix("./")
     for pat in globs:
-        if _glob_to_regex(pat).match(norm):
+        regex = _glob_to_regex(pat)
+        candidates = [norm] if "/" in pat.replace("\\", "/").strip("/") else norm.split("/")
+        if any(regex.match(candidate) for candidate in candidates):
             return True
     return False
 
@@ -170,8 +174,9 @@ def _reviewers_for_policy(policy: dict[str, Any]) -> tuple[str, ...]:
     return ("principal", "security", "uiux")
 
 
-def _has_screenshots(worktree: Path, job_id: str) -> bool:
-    ev_dir = worktree / ".pr-evidence" / job_id
+def _has_screenshots(worktree: Path) -> bool:
+    """The worktree belongs to one job, and its evidence folder need not be named after the job ID."""
+    ev_dir = worktree / ".pr-evidence"
     if not ev_dir.exists():
         return False
     return any(p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") for p in ev_dir.rglob("*"))
@@ -211,11 +216,11 @@ def workflow_plan_review(
         non_test = [f for f in files if not is_test_file(f, policy)]
         sensitive = [f for f in non_test if match_any(f, security_globs)]
         ui_files = [f for f in files if match_any(f, ui_globs)]
-        return {"sensitive": sensitive, "ui_files": ui_files}
+        return {"non_test": non_test, "sensitive": sensitive, "ui_files": ui_files}
 
     full_surf = surface_analysis(full_diff)
     ev_ready = _check_evidence_ready(store.root) if e2e_enabled else False
-    screenshots_exist = _has_screenshots(worktree, job_id) if e2e_enabled else False
+    screenshots_exist = _has_screenshots(worktree) if e2e_enabled else False
     has_ui_or_copy = bool(full_surf["ui_files"] or spec_info["user_facing_copy"])
     has_ui_impact = bool(job.get("ui") or spec_info["ui_impact"] or full_surf["ui_files"])
 
@@ -280,7 +285,9 @@ def workflow_plan_review(
                 picked.append(rev)
             elif prev == "PASS":
                 newly_triggered = False
-                if rev == "security" and inc_surf["sensitive"]:
+                if rev == "principal" and inc_surf["non_test"]:
+                    newly_triggered = True
+                elif rev == "security" and inc_surf["sensitive"]:
                     newly_triggered = True
                 elif rev == "uiux" and inc_surf["ui_files"] and (not e2e_enabled or screenshots_exist):
                     newly_triggered = True
@@ -305,8 +312,10 @@ def workflow_plan_review(
                     eligible = True
                 elif rev == "security":
                     reason = "no high-risk security or API paths touched; covered by principal review"
-                elif rev == "uiux":
+                elif rev == "uiux" and not has_ui_or_copy:
                     reason = "no UI files or user-facing copy changed"
+                elif rev == "uiux":
+                    reason = "no rendered screenshots available under .pr-evidence/"
 
                 if eligible:
                     verdicts[rev] = "pending"

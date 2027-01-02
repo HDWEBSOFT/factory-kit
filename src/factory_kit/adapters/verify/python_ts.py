@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import subprocess
 import tempfile
@@ -91,6 +92,18 @@ def _format_vitest_related_label(
     return f"npx vitest related <{len(related_inputs)} changed files> {' '.join(opts)}".strip()
 
 
+def _format_check_cmd(comp_dir: Path, changed_rel_files: list[str]) -> list[str] | None:
+    """Check only the files of this diff, so that older unformatted files do not fail the job."""
+    try:
+        package = json.loads((comp_dir / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if "prettier" not in str((package.get("scripts") or {}).get("format:check", "")):
+        return None
+    files = [f for f in changed_rel_files if (comp_dir / f).is_file()]
+    return ["npx", "prettier", "--check", "--ignore-unknown", *files] if files else None
+
+
 def _run_py_ts_component_suite(
     component: str,
     comp_dir: Path,
@@ -110,10 +123,14 @@ def _run_py_ts_component_suite(
     eff_scope = "affected" if str(scope or "full").strip().lower() == "affected" else "full"
 
     if component == "frontend":
-        for label, cmd in (
+        frontend_checks = [
             ("lint", ["npm", "run", "lint"]),
             ("type-check", ["npm", "run", "type-check"]),
-        ):
+        ]
+        format_cmd = _format_check_cmd(comp_dir, changed_rel_files or [])
+        if format_cmd:
+            frontend_checks.append(("format", format_cmd))
+        for label, cmd in frontend_checks:
             proc = runner.run_cmd(cmd, comp_dir, timeout=pre_timeout, log_file=log_file)
             pre_checks.append(
                 {
